@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,6 +78,8 @@ type ScreenResult struct {
 	Done        map[string]bool `json:"done,omitempty"` // frames already judged, so a restart or retry carries on
 	Attempts    int             `json:"attempts,omitempty"`
 	RetryAt     int64           `json:"retryAt,omitempty"`
+	Model       string          `json:"model,omitempty"` // the server and model that judged it
+	Pack        string          `json:"pack,omitempty"`  // names and sizes of the sampled files; "" when they could not be read
 }
 
 func (r *ScreenResult) pending() bool { return r != nil && !r.Approved && r.Status != "clean" }
@@ -138,6 +141,7 @@ func (e *Engine) saveScreen(id int64, r *ScreenResult) {
 
 // clearScreen removes everything the check stored for a job that is finished, rejected or deleted.
 func (e *Engine) clearScreen(id int64) {
+	e.St.DeleteKV(screenGoneKey(id))
 	e.St.DeleteKV(screenKey(id))
 	e.St.DeleteKV(screenParkKey(id))
 	e.St.DeleteKV(screenUnparkKey(id))
@@ -210,11 +214,22 @@ func (e *Engine) screenGate(inst store.Instance, set store.Settings, j *store.Jo
 		return v
 	}
 	samples := screenSamples(v.Screen)
-	fp := screenFingerprint(inst, set, samples)
+	model, pack := screenModelID(set), screenPackID(inst, samples)
 	r := e.Screen(j.ID)
-	if r == nil || r.Fingerprint != fp {
+	// A result stands for the same pack; files that cannot be read right now say nothing about that. A changed server
+	// or model only restarts a check that has not been passed or approved.
+	switch {
+	case r == nil || !slices.Equal(r.Samples, samples) || (pack != "" && r.Pack != "" && r.Pack != pack) || (r.pending() && r.Model != model):
 		e.clearFrames(j.ID)
-		r = &ScreenResult{Status: "running", Findings: []ScreenFinding{}, Fingerprint: fp, Samples: samples, Title: j.Title}
+		sum := sha256.Sum256([]byte(model + pack + strings.Join(samples, "\x00")))
+		r = &ScreenResult{Status: "running", Findings: []ScreenFinding{}, Fingerprint: hex.EncodeToString(sum[:]),
+			Samples: samples, Title: j.Title, Model: model, Pack: pack}
+		e.saveScreen(j.ID, r)
+	case (pack != "" && r.Pack == "") || r.Model != model:
+		if pack != "" {
+			r.Pack = pack
+		}
+		r.Model = model
 		e.saveScreen(j.ID, r)
 	}
 	if r.pending() {
@@ -378,6 +393,32 @@ func (e *Engine) finishScreen(j store.Job, r *ScreenResult, err error) {
 	}
 }
 
+// advancePassed moves on jobs whose check has passed or been approved. Cycles do this while the scheduler is on; this
+// covers the rest of the time, including the wait for Sonarr to list a returned download again.
+func (e *Engine) advancePassed(ctx context.Context) {
+	jobs, err := e.St.Jobs(true, 10000)
+	if err != nil {
+		return
+	}
+	set := e.St.Settings()
+	for _, j := range jobs {
+		r := e.Screen(j.ID)
+		if j.Status != "holding" || r == nil || r.pending() || !strings.HasPrefix(j.Message, "promo check") {
+			continue
+		}
+		inst, err := e.St.Instance(j.InstID)
+		if err != nil || !inst.Enabled {
+			continue
+		}
+		c := client(inst)
+		queue, err := c.Queue(ctx, time.Minute)
+		if err != nil {
+			continue
+		}
+		e.advance(ctx, inst, c, set, j, queue)
+	}
+}
+
 // stopScreens cancels running workers; their checks resume from the saved frames after a restart.
 func (e *Engine) stopScreens() {
 	if e.screenStop != nil {
@@ -401,18 +442,24 @@ func screenSamples(files []screenFile) []string {
 	return out
 }
 
-func screenFingerprint(inst store.Instance, set store.Settings, samples []string) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%q %q\n", set.ScreenURL, set.ScreenModel)
+func screenModelID(set store.Settings) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q %q", set.ScreenURL, set.ScreenModel))
+	return hex.EncodeToString(sum[:])
+}
+
+// screenPackID identifies the sampled files by name and size only: parking the torrent can move them, which must not
+// look like a new pack. It is "" when any of them cannot be read, which says nothing about whether they changed.
+func screenPackID(inst store.Instance, samples []string) string {
+	var b []byte
 	for _, p := range samples {
-		// Name and size only: parking the torrent can move the files, which must not look like a new pack.
-		var size int64
-		if st, err := os.Stat(filepath.Clean(mapPath(inst, p))); err == nil {
-			size = st.Size()
+		st, err := os.Stat(filepath.Clean(mapPath(inst, p)))
+		if err != nil {
+			return ""
 		}
-		fmt.Fprintf(h, "%q %d\n", p, size)
+		b = fmt.Appendf(b, "%q %d\n", p, st.Size())
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 var (

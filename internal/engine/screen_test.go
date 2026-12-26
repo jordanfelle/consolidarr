@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -372,8 +374,9 @@ func TestScreenRejectAndDeleteOfParkedPack(t *testing.T) {
 			}
 			if action == "reject" {
 				got, err := v.e.RejectJob(context.Background(), j.ID, true)
-				if err != nil || got.Status != "failed" || v.fake.failed.Load() != 7 {
-					t.Fatalf("%v %q (%s), blocklisted %d", err, got.Status, got.Message, v.fake.failed.Load())
+				// marking the grab failed makes Sonarr search, so no second search may be started
+				if err != nil || got.Status != "failed" || v.fake.failed.Load() != 7 || len(v.fake.searches) != 0 {
+					t.Fatalf("%v %q (%s), blocklisted %d, searches %v", err, got.Status, got.Message, v.fake.failed.Load(), v.fake.searches)
 				}
 			} else if err := v.e.DeleteJob(context.Background(), j.ID, true); err != nil {
 				t.Fatal(err)
@@ -521,5 +524,188 @@ func TestScreenRetriesErrorsWithBackoffAndKeepsProgress(t *testing.T) {
 	v.e.saveScreen(j.ID, r)
 	if got := check(v, t, j.ID, set); got.Status != "importing" || f.count() != len(screenTimes) {
 		t.Fatalf("%q (%s), %d model calls", got.Status, got.Message, f.count())
+	}
+}
+
+func TestScreenPlainRejectOfParkedPackStartsNoSearch(t *testing.T) {
+	v, _, _, j, set := parkedEnv(t, "A, the MTV logo")
+	fakeFrames(t, nil)
+	v.fake.history = []map[string]any{{"id": 7, "eventType": "grabbed", "downloadId": "D"}}
+	check(v, t, j.ID, set)
+	got, err := v.e.RejectJob(context.Background(), j.ID, false)
+	if err != nil || got.Status != "failed" || v.fake.failed.Load() != 0 || len(v.fake.searches) != 0 {
+		t.Fatalf("%v %q (%s), marked failed %d, searches %v", err, got.Status, got.Message, v.fake.failed.Load(), v.fake.searches)
+	}
+	if !strings.Contains(got.Message, "NOT blocklisted") || strings.Contains(got.Message, "and blocklisted") {
+		t.Fatalf("message %q", got.Message)
+	}
+}
+
+func TestScreenParkWithALostReplyIsStillKnown(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	q.lostReply = true
+	got := check(v, t, j.ID, set)
+	if p := v.e.parking(j.ID); p == nil || p.From != "btn" || p.To != DefaultReviewCategory || !strings.Contains(got.Message, "leaves it alone") {
+		t.Fatalf("record %+v, message %q", p, got.Message)
+	}
+}
+
+func TestScreenParkThatFailsSaysSoAndIsRetried(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	q.parkFails = true
+	for range 2 {
+		if got := check(v, t, j.ID, set); !strings.Contains(got.Message, "may import it by itself") || q.category() != "btn" {
+			t.Fatalf("category %q, message %q", q.category(), got.Message)
+		}
+	}
+	q.mu.Lock()
+	q.parkFails = false
+	q.mu.Unlock()
+	if got := check(v, t, j.ID, set); q.category() != DefaultReviewCategory || !strings.Contains(got.Message, "leaves it alone") {
+		t.Fatalf("category %q, message %q", q.category(), got.Message)
+	}
+}
+
+func TestScreenReturnsATorrentAfterTheCategorySettingChanged(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	set.ReviewCategory = "elsewhere"
+	_ = v.st.SaveSettings(set)
+	if err := v.e.ApproveScreen(context.Background(), j.ID, token(v, j.ID)); err != nil {
+		t.Fatal(err)
+	}
+	pass(v, t, j.ID, set, nil)
+	if q.category() != "btn" {
+		t.Fatalf("stranded in %q", q.category())
+	}
+}
+
+func TestScreenApprovalSurvivesAModelChange(t *testing.T) {
+	v, q, f, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	if err := v.e.ApproveScreen(context.Background(), j.ID, token(v, j.ID)); err != nil {
+		t.Fatal(err)
+	}
+	pass(v, t, j.ID, set, nil) // moved back
+	calls := f.count()
+	set.ScreenModel = "another"
+	got := check(v, t, j.ID, set)
+	if got.Status != "importing" || !v.e.Screen(j.ID).Approved || f.count() != calls || q.category() != "btn" {
+		t.Fatalf("%q (%s), approved %v, category %q", got.Status, got.Message, v.e.Screen(j.ID).Approved, q.category())
+	}
+}
+
+func TestScreenUnreadableFileIsNotANewPack(t *testing.T) {
+	v := setup(t, []int{1, 2, 3})
+	f := newFakeVision(t, "A, a logo")
+	fakeFrames(t, nil)
+	p := filepath.Join(t.TempDir(), "e2.mkv")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set := screened(f)
+	_ = v.st.SaveSettings(set)
+	j := v.job(t, time.Time{})
+	vd := verdict{State: "ok", Screen: []screenFile{{Path: p}}}
+	v.e.screenGate(v.inst, set, &j, vd)
+	v.e.screenWG.Wait()
+	before := v.e.Screen(j.ID)
+	before.Approved = true
+	v.e.saveScreen(j.ID, before)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.e.screenGate(v.inst, set, &j, vd); got.State != "ok" || v.e.Screen(j.ID).Fingerprint != before.Fingerprint {
+		t.Fatalf("state %q, result %+v", got.State, v.e.Screen(j.ID))
+	}
+}
+
+func TestDeletingAnInstanceCleansUpParkedJobs(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	if err := v.e.DeleteInstance(context.Background(), j.InstID); err != nil {
+		t.Fatal(err)
+	}
+	if q.category() != "seed-btn" {
+		t.Fatalf("category %q", q.category())
+	}
+	for _, k := range []string{screenKey(j.ID), screenFrameKey(j.ID, 0), screenParkKey(j.ID), reviewCatKey(j.ID)} {
+		if v.st.KV(k) != "" {
+			t.Errorf("%s was left behind", k)
+		}
+	}
+}
+
+func TestDeletingAJobForgetsWhereItsTorrentCameFrom(t *testing.T) {
+	v, _, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	if err := v.e.DeleteJob(context.Background(), j.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if v.st.KV(reviewCatKey(j.ID)) != "" {
+		t.Fatal("the next job with this id would inherit the category")
+	}
+}
+
+func TestScreenClosesAJobWhoseParkedTorrentIsGone(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	old := screenGoneAfter
+	screenGoneAfter = 0
+	t.Cleanup(func() { screenGoneAfter = old })
+	q.mu.Lock()
+	q.torrent = nil
+	q.mu.Unlock()
+	for n := 1; n <= screenGoneTimes; n++ {
+		got := pass(v, t, j.ID, set, nil)
+		if want := n == screenGoneTimes; (got.Status == "lost") != want {
+			t.Fatalf("pass %d: %q (%s)", n, got.Status, got.Message)
+		}
+	}
+	if v.st.KV(screenKey(j.ID)) != "" || v.st.KV(screenParkKey(j.ID)) != "" {
+		t.Fatal("state left behind")
+	}
+}
+
+func TestScreenPassedJobMovesOnWithTheSchedulerOff(t *testing.T) {
+	v := setup(t, []int{1, 2, 3})
+	f := newFakeVision(t, "D")
+	fakeFrames(t, nil)
+	set := screened(f)
+	set.SchedulerEnabled = false
+	_ = v.st.SaveSettings(set)
+	id, err := v.st.SaveInstance(storeInstance(v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := v.job(t, time.Time{})
+	j.InstID = id
+	if err := v.st.UpdateJob(j); err != nil {
+		t.Fatal(err)
+	}
+	v.fake.queueItems = []map[string]any{}
+	for _, q := range completed() {
+		b, _ := json.Marshal(q)
+		m := map[string]any{}
+		_ = json.Unmarshal(b, &m)
+		v.fake.queueItems = append(v.fake.queueItems, m)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { v.e.Start(ctx); close(stopped) }()
+	t.Cleanup(func() { cancel(); <-stopped; v.e.screenWG.Wait() })
+	pass(v, t, j.ID, set, completed())
+	for deadline := time.Now().Add(10 * time.Second); v.status(t, j.ID).Status != "importing"; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			got := v.status(t, j.ID)
+			t.Fatalf("still %q (%s)", got.Status, got.Message)
+		}
 	}
 }

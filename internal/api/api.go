@@ -254,7 +254,7 @@ func (a *API) getInstance(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err := a.St.DeleteInstance(id); err != nil {
+	if err := a.Eng.DeleteInstance(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrJobBusy) {
 			fail(w, 409, err.Error())
 			return
@@ -651,7 +651,7 @@ func (a *API) screenResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res.Fingerprint = res.Token() // what an approval must quote back
-	res.Samples, res.Title, res.Done, res.Attempts, res.RetryAt = nil, "", nil, 0, 0
+	res.Samples, res.Title, res.Done, res.Attempts, res.RetryAt, res.Model, res.Pack = nil, "", nil, 0, 0, "", ""
 	ok(w, res)
 }
 

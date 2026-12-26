@@ -519,7 +519,11 @@ func (e *Engine) Start(ctx context.Context) {
 			e.finishOnce() // the scheduler subsumes a one-off run; do not leave it dangling at "0 of N"
 			once = e.Once()
 		}
-		if !shouldCycle(set, once) || time.Since(last) < time.Duration(max(set.CycleMinutes, 1))*time.Minute {
+		if !shouldCycle(set, once) {
+			e.advancePassed(ctx)
+			continue
+		}
+		if time.Since(last) < time.Duration(max(set.CycleMinutes, 1))*time.Minute {
 			continue
 		}
 		last = time.Now()
@@ -1174,8 +1178,9 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		return
 	}
 	if p := e.parking(j.ID); p != nil && j.Kind != kindReview {
-		e.advanceParked(ctx, inst, set, &j, *p)
-		return
+		if e.advanceParked(ctx, inst, set, &j, *p) {
+			return
+		}
 	}
 	if j.Kind == kindReview && e.Qbit != nil {
 		e.advanceReview(ctx, inst, c, set, j, queue)

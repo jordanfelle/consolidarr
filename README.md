@@ -166,7 +166,10 @@ model before anything is deleted or imported. It is off until that URL is set.
 - A finding holds the job. **Review check** on the Replacements page shows the file, time, model answer and frame;
   **Approve and continue** accepts exactly the findings shown (dry run and manual approval still apply to the
   replacement), **Reject pack** rejects it like any other held pack. A parked torrent that is rejected, or whose job
-  is deleted, is kept and moved to its seed category. A held pack is never rejected automatically.
+  is deleted, is kept and moved to its seed category. For a parked pack the only way to blocklist is Sonarr's grab
+  history, which starts a new search, so it is blocklisted only when you reject with "search again"; otherwise the
+  season is left alone for a week. A parked torrent that disappears from qBittorrent closes its job. A held pack is
+  never rejected automatically.
 - If a frame cannot be read or the model cannot be reached, the job is held too, and the check is retried after 1
   minute, then at doubling intervals up to 6 hours. **Retry now** runs it again at once.
 - It needs ffmpeg (in the Docker image) and the download directory mounted and readable, like ffprobe verification.

@@ -418,7 +418,7 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 	if j.Deleted > 0 {
 		return fmt.Errorf("your old files were already deleted, so this pack is the only copy of the season; use Retry or Adopt instead of rejecting it")
 	}
-	aside := ""
+	aside, searched := "", false
 	if e.parking(j.ID) != nil { // parked by the promo check: it goes to its seed category, not back to Sonarr
 		where, err := e.setAsideParked(ctx, *j)
 		if err != nil {
@@ -450,15 +450,18 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 		}
 	} else if aside != "" {
 		msg += " (the download was kept: " + aside + ")"
-		if !strings.HasPrefix(aside, "moved to seed-") || !e.blocklistParked(ctx, c, *j) {
-			msg += "; the release was NOT blocklisted"
-			if research {
-				research = false
-				msg += ", so no search was started (it would find the same release)"
-			}
+		// With no queue item, the only way to blocklist is to mark the grab failed in history, which makes Sonarr
+		// search again by itself: so it is done only when a new search was asked for, and no second one is started.
+		if research && strings.HasPrefix(aside, "moved to seed-") && e.blocklistParked(ctx, c, *j) {
+			searched = true
+		} else {
+			msg = strings.Replace(msg, " and blocklisted", "", 1)
+			msg = strings.Replace(msg, "; searching for another", "", 1)
+			msg += "; the release was NOT blocklisted and no search was started"
+			skip, research = max(skip, reviewBackOff), false // or the same release is grabbed again
 		}
 	}
-	if research {
+	if research && !searched {
 		if _, err := c.SeasonSearch(ctx, j.SeriesID, j.Season); err != nil {
 			return err
 		}
