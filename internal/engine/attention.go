@@ -295,6 +295,7 @@ func (e *Engine) AdvanceJob(ctx context.Context, id int64) (store.Job, error) {
 		return job, err
 	}
 	e.forgetScreen(id) // "Retry now" runs an unapproved promo check again
+	e.St.SetKV(manualKey(id), "1")
 	var flipErr error
 	if job.Status == "lost" || job.Status == "failed" { // give it another go
 		func() {
@@ -453,7 +454,8 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 		// With no queue item, the only way to blocklist is to mark the grab failed in history, which makes Sonarr
 		// search again by itself: so it is done only when a new search was asked for, and no second one is started.
 		if research && strings.HasPrefix(aside, "moved to seed-") && e.blocklistParked(ctx, c, *j) {
-			searched = true
+			searched = true // Sonarr decides whether to search after a failed grab (it has a setting for it)
+			msg = strings.Replace(msg, "; searching for another", "; Sonarr may search for another", 1)
 		} else {
 			msg = strings.Replace(msg, " and blocklisted", "", 1)
 			msg = strings.Replace(msg, "; searching for another", "", 1)

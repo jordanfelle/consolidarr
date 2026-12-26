@@ -196,7 +196,7 @@ func (e *Engine) parkedGone(j *store.Job) {
 		e.St.SetKV(screenGoneKey(j.ID), fmt.Sprint(n, " ", since))
 		return
 	}
-	j.Status, j.Message = "lost", "the torrent is no longer in qBittorrent; your files were not touched"
+	j.Status, j.Message = "lost", "the torrent is no longer in qBittorrent; "+filesNote(*j)
 	if err := e.St.UpdateJob(*j); err != nil {
 		return
 	}
@@ -260,6 +260,16 @@ func (e *Engine) blocklistParked(ctx context.Context, c *sonarr.Client, j store.
 	return false
 }
 
+const forgetTimeout = 30 * time.Second
+
+// filesNote says what a job that stops here has done to the library: a retried one may have swapped some files.
+func filesNote(j store.Job) string {
+	if j.Deleted > 0 {
+		return "some of your files may already have been replaced"
+	}
+	return "your files were not touched"
+}
+
 // DeleteJob removes a job from the list, with what was stored for it. A torrent the check had parked is set aside in
 // its seed category, never deleted and never handed back to Sonarr unchecked.
 func (e *Engine) DeleteJob(ctx context.Context, id int64, force bool) error {
@@ -296,6 +306,10 @@ func (e *Engine) DeleteInstance(ctx context.Context, id int64) error {
 
 // forgetJob cleans up after a job that has been removed (job ids can be reused). The caller holds its lock.
 func (e *Engine) forgetJob(ctx context.Context, j store.Job) {
+	// The job is already gone, so a caller who gives up must not leave its torrent parked.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forgetTimeout)
+	defer cancel()
+	e.St.DeleteKV(manualKey(j.ID))
 	if e.parking(j.ID) != nil {
 		if where, err := e.setAsideParked(ctx, j); err != nil {
 			e.St.Event("warn", fmt.Sprintf("%s S%02d: deleted the job but its parked torrent stays where it is: %v", j.Title, j.Season, err))

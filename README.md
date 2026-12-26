@@ -168,7 +168,9 @@ model before anything is deleted or imported. It is off until that URL is set.
   replacement), **Reject pack** rejects it like any other held pack. A parked torrent that is rejected, or whose job
   is deleted, is kept and moved to its seed category. For a parked pack the only way to blocklist is Sonarr's grab
   history, which starts a new search, so it is blocklisted only when you reject with "search again"; otherwise the
-  season is left alone for a week. A parked torrent that disappears from qBittorrent closes its job. A held pack is
+  season is left alone for a week. A parked torrent that disappears from qBittorrent closes its job. With the scheduler off,
+  checks still finish and retry, but a passed job stops at "ready" unless you approved the check, pressed "Retry now"
+  or started it with a one-off run. A held pack is
   never rejected automatically.
 - If a frame cannot be read or the model cannot be reached, the job is held too, and the check is retried after 1
   minute, then at doubling intervals up to 6 hours. **Retry now** runs it again at once.

@@ -735,7 +735,8 @@ func (e *Engine) topUp(ctx context.Context, inst store.Instance, c *sonarr.Clien
 			}
 			return false
 		}
-		if _, err := e.grab(ctx, inst, r, p.GUID, p.IndexerID, p.Title, float64(p.Size)/1e9, p.Indexer, kind, ov); err != nil {
+		id, err := e.grab(ctx, inst, r, p.GUID, p.IndexerID, p.Title, float64(p.Size)/1e9, p.Indexer, kind, ov)
+		if err != nil {
 			wait := 24 * time.Hour
 			if clientUnreachable(err) {
 				wait = time.Hour // the download client was down, not the pack: try again soon
@@ -745,7 +746,9 @@ func (e *Engine) topUp(ctx context.Context, inst store.Instance, c *sonarr.Clien
 			return false
 		}
 		active = append(active, store.Job{})
+		e.St.DeleteKV(manualKey(id)) // job ids can be reused
 		if oneOff {
+			e.St.SetKV(manualKey(id), "1")
 			e.bumpOnce()
 		}
 		time.Sleep(grabPause) // let the download client breathe between grabs
@@ -1242,7 +1245,7 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 			j.Status, j.Progress = "downloading", prog // an unchanged job is not rewritten, so `updated` means "last progress"
 			_ = e.St.UpdateJob(j)
 		case time.Since(time.Unix(j.Updated, 0)) > stallAfter:
-			j.Status, j.Message = "failed", fmt.Sprintf("the download has not moved for %d hours (%d%%) and is still in Sonarr's queue; your files were not touched. Check the download client, then Retry now or Reject pack", int(stallAfter.Hours()), prog)
+			j.Status, j.Message = "failed", fmt.Sprintf("the download has not moved for %d hours (%d%%) and is still in Sonarr's queue; %s. Check the download client, then Retry now or Reject pack", int(stallAfter.Hours()), prog, filesNote(j))
 			e.St.Event("warn", label+": "+j.Message)
 			_ = e.St.UpdateJob(j)
 		}
@@ -1270,7 +1273,7 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		if v.Screened {
 			j.Message += e.parkScreened(ctx, set, &j)
 		}
-		if e.holdExpired(&j, boundID, v.Kind, set) {
+		if ctx.Value(passiveKey{}) == nil && e.holdExpired(&j, boundID, v.Kind, set) {
 			// A rejected dual-audio pack is blocklisted, so a few hours later the search finds the next best one; a dub
 			// has often several candidates (some of them another series' pack that Sonarr's matcher let through).
 			skip := 7 * 24 * time.Hour
@@ -1288,9 +1291,14 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		if e.Screen(j.ID) != nil {
 			set = e.St.Settings() // the check took a while: dry run or automatic deletion may have been changed meanwhile
 		}
+		idle := ctx.Value(passiveKey{}) != nil && !set.SchedulerEnabled && !e.userStarted(j.ID)
 		switch {
-		case set.DryRun || !set.AutoDelete:
-			j.Status, j.Message = "ready", fmt.Sprintf("verified %d files and episode coverage; waiting for manual approval or dry run is on", v.Probed)
+		case set.DryRun || !set.AutoDelete || idle:
+			why := "waiting for manual approval or dry run is on"
+			if idle && !set.DryRun && set.AutoDelete {
+				why = "waiting for your approval, because the scheduler is off"
+			}
+			j.Status, j.Message = "ready", fmt.Sprintf("verified %d files and episode coverage; %s", v.Probed, why)
 			if len(v.Mapping) > 0 {
 				j.Message += fmt.Sprintf(". The pack numbers episodes differently from Sonarr; approving imports it with %s", v.Message)
 			}

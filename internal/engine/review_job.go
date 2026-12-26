@@ -47,6 +47,9 @@ func (e *Engine) advanceReview(ctx context.Context, inst store.Instance, c *sona
 		_ = e.St.UpdateJob(j)
 		e.clearScreen(j.ID)
 	}
+	if r := e.Screen(j.ID); r != nil && r.pending() && set.ScreenURL != "" {
+		e.resumeScreen(inst, set, j.ID, r) // a hand-approved pack's check, interrupted by a restart or due a retry
+	}
 	if j.DownloadID == "" {
 		id := e.bindReview(&j, queue)
 		if id == "" {

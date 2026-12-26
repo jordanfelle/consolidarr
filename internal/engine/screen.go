@@ -29,6 +29,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jordanfelle/consolidarr/internal/sonarr"
 	"github.com/jordanfelle/consolidarr/internal/store"
 )
 
@@ -393,30 +394,87 @@ func (e *Engine) finishScreen(j store.Job, r *ScreenResult, err error) {
 	}
 }
 
-// advancePassed moves on jobs whose check has passed or been approved. Cycles do this while the scheduler is on; this
-// covers the rest of the time, including the wait for Sonarr to list a returned download again.
+// passiveKey marks an advance made while no cycle runs: it may move a check along, but it starts no replacement the
+// user did not ask for and rejects nothing.
+type passiveKey struct{}
+
+func manualKey(id int64) string { return fmt.Sprintf("screenmanual:%d", id) }
+
+// userStarted: the user approved the check, asked for this job to run (Adopt, Retry now), or it is from a one-off run.
+func (e *Engine) userStarted(id int64) bool {
+	r := e.Screen(id)
+	return e.St.KV(manualKey(id)) != "" || (r != nil && r.Approved)
+}
+
+// advancePassed keeps the promo check's jobs moving while no cycle runs: it resumes pending checks and retries, and
+// takes passed ones on to "ready" (or into the replacement, for jobs the user started).
 func (e *Engine) advancePassed(ctx context.Context) {
 	jobs, err := e.St.Jobs(true, 10000)
 	if err != nil {
 		return
 	}
-	set := e.St.Settings()
+	byInst := map[int64][]store.Job{}
 	for _, j := range jobs {
-		r := e.Screen(j.ID)
-		if j.Status != "holding" || r == nil || r.pending() || !strings.HasPrefix(j.Message, "promo check") {
+		parked := e.parking(j.ID) != nil
+		if j.Status != "holding" || (!parked && e.Screen(j.ID) == nil) {
 			continue
 		}
-		inst, err := e.St.Instance(j.InstID)
-		if err != nil || !inst.Enabled {
-			continue
+		if parked || strings.HasPrefix(j.Message, "promo check") ||
+			(strings.HasPrefix(j.Message, "waiting: ") && e.userStarted(j.ID)) {
+			byInst[j.InstID] = append(byInst[j.InstID], j)
 		}
-		c := client(inst)
-		queue, err := c.Queue(ctx, time.Minute)
-		if err != nil {
-			continue
-		}
-		e.advance(ctx, inst, c, set, j, queue)
 	}
+	for id, js := range byInst {
+		if inst, err := e.St.Instance(id); err == nil && inst.Enabled {
+			e.safeAdvance(ctx, inst, e.St.Settings(), js)
+		}
+	}
+}
+
+// safeAdvance is advancePassed for one instance, with the panic and health handling of a cycle.
+func (e *Engine) safeAdvance(ctx context.Context, inst store.Instance, set store.Settings, jobs []store.Job) {
+	defer func() {
+		if p := recover(); p != nil {
+			e.St.Event("error", fmt.Sprintf("%s: panic while advancing checked jobs: %v", inst.Name, p))
+		}
+	}()
+	var c *sonarr.Client
+	var queue []sonarr.QueueItem
+	for _, j := range jobs {
+		if e.draining.Load() {
+			return
+		}
+		if set.ScreenURL != "" && e.parking(j.ID) == nil && e.resumePending(inst, set, j.ID) {
+			continue // nothing to verify again until the check has an answer
+		}
+		if c == nil {
+			c = client(inst)
+			why := healthy(ctx, c)
+			e.mu.Lock()
+			e.Healthy[inst.ID] = why
+			e.mu.Unlock()
+			if why != "" {
+				e.warnOften(fmt.Sprintf("screen-health:%d", inst.ID), fmt.Sprintf("%s unhealthy (%s); checked jobs wait", inst.Name, why))
+				return
+			}
+			var err error
+			if queue, err = c.Queue(ctx, time.Minute); err != nil {
+				return
+			}
+		}
+		e.advance(context.WithValue(ctx, passiveKey{}, true), inst, c, set, j, queue)
+	}
+}
+
+// resumePending restarts the worker of an unfinished check, and reports whether the job has one.
+func (e *Engine) resumePending(inst store.Instance, set store.Settings, id int64) bool {
+	defer e.jobMu.lock(id)()
+	r := e.Screen(id)
+	if r == nil || !r.pending() {
+		return false
+	}
+	e.resumeScreen(inst, set, id, r)
+	return true
 }
 
 // stopScreens cancels running workers; their checks resume from the saved frames after a restart.

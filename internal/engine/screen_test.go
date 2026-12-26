@@ -702,10 +702,152 @@ func TestScreenPassedJobMovesOnWithTheSchedulerOff(t *testing.T) {
 	go func() { v.e.Start(ctx); close(stopped) }()
 	t.Cleanup(func() { cancel(); <-stopped; v.e.screenWG.Wait() })
 	pass(v, t, j.ID, set, completed())
-	for deadline := time.Now().Add(10 * time.Second); v.status(t, j.ID).Status != "importing"; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); v.status(t, j.ID).Status != "ready"; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			got := v.status(t, j.ID)
 			t.Fatalf("still %q (%s)", got.Status, got.Message)
 		}
+	}
+}
+
+// offEnv holds a job on a finished or unfinished check with the scheduler off, its download listed and complete.
+func offEnv(t *testing.T, answer string) (*env, *fakeVision, store.Job, store.Settings) {
+	t.Helper()
+	v := setup(t, []int{1, 2, 3})
+	f := newFakeVision(t, answer)
+	set := screened(f)
+	set.SchedulerEnabled = false
+	_ = v.st.SaveSettings(set)
+	id, err := v.st.SaveInstance(storeInstance(v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := v.job(t, time.Time{})
+	j.InstID = id
+	if err := v.st.UpdateJob(j); err != nil {
+		t.Fatal(err)
+	}
+	v.fake.queueItems = nil
+	for _, q := range completed() {
+		b, _ := json.Marshal(q)
+		m := map[string]any{}
+		_ = json.Unmarshal(b, &m)
+		v.fake.queueItems = append(v.fake.queueItems, m)
+	}
+	t.Cleanup(v.e.screenWG.Wait)
+	return v, f, j, set
+}
+
+func idlePass(v *env) {
+	v.e.advancePassed(context.Background())
+	v.e.screenWG.Wait()
+}
+
+func TestSchedulerOffPassedCheckStopsAtReadyUnlessTheUserStartedIt(t *testing.T) {
+	for name, start := range map[string]func(*env, int64){
+		"":       func(*env, int64) {},
+		"manual": func(v *env, id int64) { v.st.SetKV(manualKey(id), "1") },
+		"approved": func(v *env, id int64) {
+			r := v.e.Screen(id)
+			r.Approved = true
+			v.e.saveScreen(id, r)
+		},
+	} {
+		t.Run("start="+name, func(t *testing.T) {
+			fakeFrames(t, nil)
+			v, _, j, set := offEnv(t, "D")
+			pass(v, t, j.ID, set, completed())
+			v.e.screenWG.Wait()
+			start(v, j.ID)
+			idlePass(v)
+			want := "importing"
+			if name == "" {
+				want = "ready"
+			}
+			if got := v.status(t, j.ID); got.Status != want || (name == "" && len(v.fake.deleted) != 0) {
+				t.Fatalf("%q (%s), want %q", got.Status, got.Message, want)
+			}
+		})
+	}
+}
+
+func TestSchedulerOffResumesInterruptedAndFailedChecks(t *testing.T) {
+	for _, status := range []string{"running", "error"} {
+		t.Run(status, func(t *testing.T) {
+			fakeFrames(t, nil)
+			v, f, j, set := offEnv(t, "D")
+			pass(v, t, j.ID, set, completed())
+			v.e.screenWG.Wait()
+			// as left by a restart, or by a failure whose backoff has passed
+			r := v.e.Screen(j.ID)
+			r.Status, r.Done, r.RetryAt = status, nil, 0
+			v.e.saveScreen(j.ID, r)
+			calls := f.count()
+			idlePass(v)
+			if f.count() == calls || v.e.Screen(j.ID).Status != "clean" {
+				t.Fatalf("calls %d, result %+v", f.count()-calls, v.e.Screen(j.ID))
+			}
+			idlePass(v)
+			if got := v.status(t, j.ID); got.Status != "ready" {
+				t.Fatalf("%q (%s)", got.Status, got.Message)
+			}
+		})
+	}
+}
+
+func TestSchedulerOffUnparksAfterTheServerIsCleared(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	set.ScreenURL, set.SchedulerEnabled = "", false
+	_ = v.st.SaveSettings(set)
+	v.fake.queueItems = nil
+	for _, it := range completed() {
+		b, _ := json.Marshal(it)
+		m := map[string]any{}
+		_ = json.Unmarshal(b, &m)
+		v.fake.queueItems = append(v.fake.queueItems, m)
+	}
+	v.e.advancePassed(context.Background())
+	if q.category() != "btn" {
+		t.Fatalf("category %q", q.category())
+	}
+	v.e.advancePassed(context.Background())
+	if got := v.status(t, j.ID); got.Status != "ready" || len(v.fake.deleted) != 0 {
+		t.Fatalf("%q (%s)", got.Status, got.Message)
+	}
+}
+
+func TestDeletingAJobCleansUpEvenIfTheRequestIsCancelled(t *testing.T) {
+	v, q, _, j, set := parkedEnv(t, "A, a logo")
+	fakeFrames(t, nil)
+	check(v, t, j.ID, set)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := v.e.DeleteJob(ctx, j.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if q.category() != "seed-btn" {
+		t.Fatalf("category %q", q.category())
+	}
+}
+
+func TestIdleAdvanceSurvivesAPanic(t *testing.T) {
+	v, _, j, set := offEnv(t, "D")
+	fakeFrames(t, nil)
+	pass(v, t, j.ID, set, completed())
+	v.e.screenWG.Wait()
+	panicked := false
+	v.e.killpoint = func(string) { panicked = true; panic("boom") }
+	v.st.SetKV(manualKey(j.ID), "1")
+	idlePass(v)
+	if !panicked {
+		t.Fatal("the replacement was never reached")
+	}
+}
+
+func TestFilesNoteAdmitsAPartialImport(t *testing.T) {
+	if filesNote(store.Job{}) != "your files were not touched" || strings.Contains(filesNote(store.Job{Deleted: 1}), "not touched") {
+		t.Fatal("wrong note")
 	}
 }
