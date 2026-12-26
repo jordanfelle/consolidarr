@@ -294,6 +294,8 @@ func (e *Engine) AdvanceJob(ctx context.Context, id int64) (store.Job, error) {
 	if err != nil {
 		return job, err
 	}
+	e.forgetScreen(id) // "Retry now" runs an unapproved promo check again
+	e.St.SetKV(manualKey(id), "1")
 	var flipErr error
 	if job.Status == "lost" || job.Status == "failed" { // give it another go
 		func() {
@@ -417,6 +419,14 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 	if j.Deleted > 0 {
 		return fmt.Errorf("your old files were already deleted, so this pack is the only copy of the season; use Retry or Adopt instead of rejecting it")
 	}
+	aside, searched := "", false
+	if e.parking(j.ID) != nil { // parked by the promo check: it goes to its seed category, not back to Sonarr
+		where, err := e.setAsideParked(ctx, *j)
+		if err != nil {
+			return err
+		}
+		aside = where
+	}
 	queue, err := c.Queue(ctx, time.Minute)
 	if err != nil {
 		return err
@@ -439,14 +449,28 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 		if !safe {
 			msg += "; the release was NOT blocklisted, because the torrent could not be moved out of Sonarr's reach first"
 		}
+	} else if aside != "" {
+		msg += " (the download was kept: " + aside + ")"
+		// With no queue item, the only way to blocklist is to mark the grab failed in history, which makes Sonarr
+		// search again by itself: so it is done only when a new search was asked for, and no second one is started.
+		if research && strings.HasPrefix(aside, "moved to seed-") && e.blocklistParked(ctx, c, *j) {
+			searched = true // Sonarr decides whether to search after a failed grab (it has a setting for it)
+			msg = strings.Replace(msg, "; searching for another", "; Sonarr may search for another", 1)
+		} else {
+			msg = strings.Replace(msg, " and blocklisted", "", 1)
+			msg = strings.Replace(msg, "; searching for another", "", 1)
+			msg += "; the release was NOT blocklisted and no search was started"
+			skip, research = max(skip, reviewBackOff), false // or the same release is grabbed again
+		}
 	}
-	if research {
+	if research && !searched {
 		if _, err := c.SeasonSearch(ctx, j.SeriesID, j.Season); err != nil {
 			return err
 		}
 	}
 	j.Status, j.Message = "failed", msg
 	_ = e.St.UpdateJob(*j)
+	e.clearScreen(j.ID)
 	e.St.SetKV(holdKey(j.ID), "")
 	e.St.Skip(skipKey(j.InstID, j.SeriesID, j.Season), skip, "rejected")
 	if isDub(j.Kind) {

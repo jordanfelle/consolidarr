@@ -464,6 +464,71 @@
       "minimum": 0,
       "default": 3,
       "description": "Remove and blocklist a pack that has been held this long for a reason that cannot fix itself (it lacks episodes you have, has nothing importable, fails probing, or uses another order), so it stops occupying an in-flight slot. 0 = never."
+     },
+     "screenUrl": {
+      "type": "string",
+      "default": "",
+      "description": "Base URL (http or https) of an OpenAI-compatible vision model server. When set, frames near the start of one file per release group per season are checked for baked-in channel idents, promos, ads and watermarks before anything is deleted or imported; a finding, or a check that could not be made, holds the job. Empty (the default) = no check."
+     },
+     "screenModel": {
+      "type": "string",
+      "default": "",
+      "description": "Model name sent to the vision server (optional)."
+     },
+     "screenTimeoutSec": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 120,
+      "description": "Timeout of each request to the vision server, in seconds."
+     }
+    }
+   },
+   "ScreenResult": {
+    "type": "object",
+    "properties": {
+     "fingerprint": {
+      "type": "string",
+      "description": "Identifies what is shown; approving requires it."
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "running",
+       "clean",
+       "flagged",
+       "error"
+      ]
+     },
+     "approved": {
+      "type": "boolean"
+     },
+     "error": {
+      "type": "string",
+      "description": "Why the check could not be made (status error)."
+     },
+     "findings": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "file": {
+         "type": "string"
+        },
+        "at": {
+         "type": "number",
+         "description": "Seconds from the start of the file."
+        },
+        "answer": {
+         "type": "string",
+         "description": "What the model answered."
+        },
+        "frame": {
+         "type": "boolean",
+         "description": "The frame image was kept: get it at frames/{n}, n being the finding's index."
+        }
+       }
+      }
      }
     }
    },
@@ -2189,12 +2254,143 @@
     ]
    }
   },
+  "/api/jobs/{id}/screen": {
+   "get": {
+    "tags": [
+     "jobs"
+    ],
+    "summary": "What the promo/watermark check found for a job",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenResult"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Missing or invalid credentials",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "security": [
+     {
+      "ApiKeyAuth": []
+     },
+     {
+      "BearerAuth": []
+     },
+     {
+      "SessionCookie": []
+     }
+    ]
+   }
+  },
+  "/api/jobs/{id}/screen/frames/{n}": {
+   "get": {
+    "tags": [
+     "jobs"
+    ],
+    "summary": "One flagged frame as a JPEG",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "image/jpeg": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Missing or invalid credentials",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Not found",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "name": "n",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "security": [
+     {
+      "ApiKeyAuth": []
+     },
+     {
+      "BearerAuth": []
+     },
+     {
+      "SessionCookie": []
+     }
+    ]
+   }
+  },
   "/api/jobs/{id}/approve": {
    "post": {
     "tags": [
      "jobs"
     ],
-    "summary": "Approve a verified 'ready' job: delete the old files and import the pack",
+    "summary": "Approve a verified 'ready' job (delete the old files and import the pack), or accept what the promo check found on a held job (it then continues under the usual rules)",
     "responses": {
      "200": {
       "description": "OK",
@@ -2232,7 +2428,7 @@
       }
      },
      "409": {
-      "description": "Job is not in the ready state",
+      "description": "Job is not ready and not held by the promo check",
       "content": {
        "application/json": {
         "schema": {
@@ -2253,6 +2449,15 @@
      }
     },
     "parameters": [
+     {
+      "name": "screen",
+      "in": "query",
+      "required": false,
+      "description": "For a job held by the promo check: the fingerprint of the findings that were looked at.",
+      "schema": {
+       "type": "string"
+      }
+     },
      {
       "name": "id",
       "in": "path",

@@ -23,6 +23,8 @@ type fakeQbit struct {
 	cats     map[string]bool
 	changes  []string
 	filesErr bool
+	// a category change that fails: with the change applied but the reply lost, or not applied at all
+	lostReply, parkFails bool
 }
 
 func newFakeQbit(t *testing.T, category string, progress float64, files ...string) *fakeQbit {
@@ -64,9 +66,16 @@ func newFakeQbit(t *testing.T, category string, progress float64, files ...strin
 	mux.HandleFunc("/api/v2/torrents/setCategory", func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.parkFails {
+			http.Error(w, "boom", 500)
+			return
+		}
 		f.torrent["category"] = r.Form.Get("category")
 		f.changes = append(f.changes, "park:"+r.Form.Get("category"))
-		f.mu.Unlock()
+		if f.lostReply {
+			http.Error(w, "boom", 500)
+		}
 	})
 	mux.HandleFunc("/api/v2/torrents/stop", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()

@@ -144,6 +144,39 @@ A pack held for a reason that cannot fix itself (it lacks episodes you have, has
 is in another order that titles cannot settle) is removed and blocklisted after *Reject a stuck pack after (hours)*
 (default 3) and the season is skipped for a week, so it stops occupying an in-flight slot.
 
+## Promo and watermark check (optional)
+
+A release can have a channel ident, a promo, an advert or a watermark burned into the picture, which no name, quality
+label or ffprobe result shows. Set **Settings > Promo check: vision server URL** to have frames looked at by a vision
+model before anything is deleted or imported. It is off until that URL is set.
+
+- The server must speak the OpenAI-compatible `POST <url>/v1/chat/completions` API with a base64 image
+  (tested with the llama.cpp server running Qwen2.5-VL-7B-Instruct). A model name and a per-frame timeout can be set.
+  No API key is sent.
+- One file per release group per season in the pack is sampled (the second one if there are several), at 1.5, 5, 10
+  and 15 seconds, scaled to 640x360. Only the opening is looked at.
+- An answer counts only if it starts with the letter A, B, C or D. Anything else is treated as a failure.
+- The check runs in the background, one job at a time, with at most 20 minutes per attempt. The job shows as held
+  while it runs, and frames already judged are not asked again after a restart or a retry.
+- While a pack is being checked or held, its torrent is moved to the review category, which your Sonarr must not use,
+  so Sonarr cannot import it by itself. It is moved back when the check passes, and this happens in dry run too. This
+  needs qBittorrent access (`CONSOLIDARR_QBIT_URL`). Without it, or if the move fails, the hold message and a warning
+  event say that Sonarr may import the pack. Sonarr can also import a download before consolidarr has first seen it
+  finish.
+- A finding holds the job. **Review check** on the Replacements page shows the file, time, model answer and frame;
+  **Approve and continue** accepts exactly the findings shown (dry run and manual approval still apply to the
+  replacement), **Reject pack** rejects it like any other held pack. A parked torrent that is rejected, or whose job
+  is deleted, is kept and moved to its seed category. For a parked pack the only way to blocklist is Sonarr's grab
+  history, which starts a new search, so it is blocklisted only when you reject with "search again"; otherwise the
+  season is left alone for a week. A parked torrent that disappears from qBittorrent closes its job. With the scheduler off,
+  checks still finish and retry, but a passed job stops at "ready" unless you approved the check, pressed "Retry now"
+  or started it with a one-off run. A held pack is
+  never rejected automatically.
+- If a frame cannot be read or the model cannot be reached, the job is held too, and the check is retried after 1
+  minute, then at doubling intervals up to 6 hours. **Retry now** runs it again at once.
+- It needs ffmpeg (in the Docker image) and the download directory mounted and readable, like ffprobe verification.
+- Turning the setting off releases held jobs on the next cycle.
+
 ## Configuration
 
 | Variable | Default | |

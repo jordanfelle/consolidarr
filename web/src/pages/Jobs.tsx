@@ -66,10 +66,62 @@ function ReviewDialog({ id, onClose }: { id: number; onClose: () => void }) {
   );
 }
 
+// A job held by the promo/watermark check says so at the start of its message.
+const heldByScreen = (j: { status: string; message: string }) => j.status === "holding" && j.message.startsWith("promo check:");
+
+// ScreenDialog shows what the promo/watermark check flagged and lets the human accept it.
+function ScreenDialog({ id, onClose }: { id: number; onClose: () => void }) {
+  const qc = useQueryClient();
+  // Refetched only while the check runs: what is shown is what gets approved.
+  const res = useQuery({
+    queryKey: ["screen", id], queryFn: () => api.screen(id), retry: false, gcTime: 0, refetchOnWindowFocus: false,
+    refetchInterval: (q) => (q.state.data?.status === "running" ? 5000 : false),
+  });
+  const approve = useMutation({
+    mutationFn: (shown: string) => api.approveScreen(id, shown),
+    onError: () => res.refetch(),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["jobs"] }); onClose(); },
+  });
+  const r = res.data;
+  return (
+    <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+      <div className="card max-h-[90vh] w-full max-w-3xl space-y-3 overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
+        <div className="text-lg font-semibold">Promo and watermark check</div>
+        {res.isLoading && <div className="text-muted">Loading…</div>}
+        {res.error && <div className="text-sm text-bad">{(res.error as Error).message}</div>}
+        {r?.status === "running" && <div className="text-muted">The check is still running.</div>}
+        {r?.status === "error" && <div className="text-sm text-warn">The check could not be completed: {r.error}</div>}
+        {r && r.findings.length > 0 && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {r.findings.map((f, n) => (
+              <figure key={n} className="space-y-1">
+                {f.frame && <img className="w-full rounded" src={api.screenFrameUrl(id, n)} alt={`Frame at ${f.at} seconds`} />}
+                <figcaption className="text-xs text-muted">
+                  <div className="truncate" title={f.file}>{f.file.split("/").pop()} at {f.at}s</div>
+                  <div className="text-warn">{f.answer}</div>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        )}
+        <div className="text-sm text-muted">
+          Approving accepts this and lets the job continue; dry run and manual approval of the replacement still apply. To refuse the pack, close this and use Reject pack.
+        </div>
+        {approve.error && <div className="text-sm text-bad">{(approve.error as Error).message}</div>}
+        <div className="flex justify-end gap-2">
+          <button className="btn" onClick={onClose}>Close</button>
+          <button className="btn btn-primary" disabled={!r || r.status === "running" || approve.isPending} onClick={() => r && approve.mutate(r.fingerprint)}>Approve and continue</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function Jobs() {
   const qc = useQueryClient();
   const [filter, setFilter] = useState("all");
   const [reviewing, setReviewing] = useState<number | null>(null);
+  const [screening, setScreening] = useState<number | null>(null);
   const jobs = useQuery({ queryKey: ["jobs", false], queryFn: () => api.jobs(false), refetchInterval: 10000 });
   const refresh = () => qc.invalidateQueries({ queryKey: ["jobs"] });
   const approve = useMutation({ mutationFn: api.approve, onSuccess: refresh });
@@ -100,23 +152,25 @@ export default function Jobs() {
         })}
       </div>
       <div className="card overflow-x-auto">
-        <table className="w-full">
-          <thead><tr><th>Season</th><th>Release</th><th>Tracker</th><th>Size</th><th>Status</th><th>Detail</th><th /></tr></thead>
-          <tbody>
+        <table className="w-full max-lg:block">
+          <thead className="max-lg:hidden"><tr><th>Season</th><th>Release</th><th>Tracker</th><th>Size</th><th>Status</th><th>Detail</th></tr></thead>
+          <tbody className="max-lg:block">
             {jobs.data?.filter((j) => FILTERS.find((f) => f.id === filter)!.match(j.status)).map((j) => (
-              <tr key={j.id}>
-                <td className="whitespace-nowrap">{j.title} S{String(j.season).padStart(2, "0")}{j.kind === "dub" && <span className="pill ml-2 text-accent" title="Replacing this season with an English dub">dub</span>}{j.kind === "dub-review" && <span className="pill ml-2 text-accent" title="A dub pack the indexer numbers S01: downloaded, then left for you to check">dub, review</span>}</td>
-                <td className="max-w-xs truncate text-muted" title={j.release}>{j.release}</td>
-                <td className="whitespace-nowrap" title={j.indexer}>{tracker(j.indexer)}</td>
-                <td className="whitespace-nowrap">{j.sizeGB.toFixed(1)} GB</td>
-                <td>
+              <tr key={j.id} className="max-lg:flex max-lg:flex-wrap max-lg:items-center max-lg:py-2">
+                <td className="whitespace-nowrap max-lg:w-full max-lg:whitespace-normal">{j.title} S{String(j.season).padStart(2, "0")}{j.kind === "dub" && <span className="pill ml-2 text-accent" title="Replacing this season with an English dub">dub</span>}{j.kind === "dub-review" && <span className="pill ml-2 text-accent" title="A dub pack the indexer numbers S01: downloaded, then left for you to check">dub, review</span>}</td>
+                <td className="max-w-48 truncate text-muted max-lg:w-full max-lg:max-w-full" title={j.release}>{j.release}</td>
+                <td className="whitespace-nowrap max-lg:py-1" title={j.indexer}>{tracker(j.indexer)}</td>
+                <td className="whitespace-nowrap max-lg:py-1">{j.sizeGB.toFixed(1)} GB</td>
+                <td className="max-lg:py-1">
                   <span className={`pill ${tone[j.status] ?? ""}`}><span aria-hidden>{glyph[j.status] ?? "•"}</span>{j.status}{j.status === "downloading" ? ` ${j.progress}%` : ""}</span>
                   {j.status === "downloading" && <div className="mt-1.5 h-1 w-24 overflow-hidden rounded-full bg-accent/15"><div className="h-full rounded-full bg-accent" style={{ width: `${j.progress}%` }} /></div>}
                 </td>
-                <td className="max-w-sm text-xs text-muted">{j.message}</td>
-                <td className="space-x-2 whitespace-nowrap text-right">
+                <td className="text-xs text-muted max-lg:w-full">
+                  {j.message}
+                  <div className="mt-2 flex flex-wrap gap-2 text-slate-200">
                   {j.status === "ready" && <button className="btn btn-primary" onClick={() => approve.mutate(j.id)}>Approve</button>}
-                  {j.kind === "dub-review" && j.status === "holding" && <button className="btn btn-primary" onClick={() => setReviewing(j.id)} title="See how this pack would be imported, then approve it">Review</button>}
+                  {heldByScreen(j) && <button className="btn btn-primary" onClick={() => setScreening(j.id)} title="See what the promo check flagged, then approve it">Review check</button>}
+                  {j.kind === "dub-review" && j.status === "holding" && !heldByScreen(j) && <button className="btn btn-primary" onClick={() => setReviewing(j.id)} title="See how this pack would be imported, then approve it">Review</button>}
                   {["holding", "lost", "failed", "ready"].includes(j.status) && !wasRejected(j.message) && (
                     <button className="btn" disabled={retry.isPending} onClick={() => retry.mutate(j.id)} title="Re-check this job now instead of waiting for the next cycle">Retry now</button>
                   )}
@@ -126,13 +180,15 @@ export default function Jobs() {
                       title="Bad pack: take it out of the queue and set the download aside (never deleted)">Reject pack</button>
                   )}
                   <button className="btn btn-danger" onClick={() => del.mutate(j.id)} title="Stop tracking (does not cancel the download or restore files)">Remove</button>
+                  </div>
                 </td>
               </tr>
             ))}
-            {jobs.data && jobs.data.filter((j) => FILTERS.find((f) => f.id === filter)!.match(j.status)).length === 0 && <tr><td colSpan={7} className="text-muted">{jobs.data.length === 0 ? "No replacements yet." : "Nothing in this state."}</td></tr>}
+            {jobs.data && jobs.data.filter((j) => FILTERS.find((f) => f.id === filter)!.match(j.status)).length === 0 && <tr><td colSpan={6} className="text-muted max-lg:block">{jobs.data.length === 0 ? "No replacements yet." : "Nothing in this state."}</td></tr>}
           </tbody>
         </table>
       </div>
+      {screening !== null && <ScreenDialog id={screening} onClose={() => setScreening(null)} />}
       {reviewing !== null && <ReviewDialog id={reviewing} onClose={() => setReviewing(null)} />}
     </div>
   );

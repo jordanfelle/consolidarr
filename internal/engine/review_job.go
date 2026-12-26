@@ -45,6 +45,10 @@ func (e *Engine) advanceReview(ctx context.Context, inst store.Instance, c *sona
 		}
 		e.St.Event("info", label+": "+msg)
 		_ = e.St.UpdateJob(j)
+		e.clearScreen(j.ID)
+	}
+	if r := e.Screen(j.ID); r != nil && r.pending() && set.ScreenURL != "" {
+		e.resumeScreen(inst, set, j.ID, r) // a hand-approved pack's check, interrupted by a restart or due a retry
 	}
 	if j.DownloadID == "" {
 		id := e.bindReview(&j, queue)
@@ -161,6 +165,10 @@ func (e *Engine) advanceReview(ctx context.Context, inst store.Instance, c *sona
 		how = "its file names say it is this season (" + detail + ")"
 	}
 	msg := fmt.Sprintf("awaiting your review: %s. Nothing has been imported or deleted. Check it, then import it in Sonarr (Manual Import onto this season) or reject it here. Folder: %s", how, tr.ContentPath)
+	if r := e.Screen(j.ID); set.ScreenURL != "" && r.pending() {
+		e.resumeScreen(inst, set, j.ID, r) // after a restart, or when a failed check is due again
+		msg = r.message()
+	}
 	if j.Status != "holding" || j.Message != msg {
 		j.Status, j.Message = "holding", msg
 		e.St.Event("warn", label+": "+msg)
@@ -251,6 +259,7 @@ func (e *Engine) RejectReview(ctx context.Context, j store.Job) (store.Job, erro
 	e.St.Skip(skipKey(j.InstID, j.SeriesID, j.Season), reviewBackOff, "rejected")
 	e.St.Skip("dub:"+skipKey(j.InstID, j.SeriesID, j.Season), reviewBackOff, "rejected")
 	e.St.SetKV(holdKey(j.ID), "")
+	e.clearScreen(j.ID)
 	e.St.Event("info", fmt.Sprintf("rejected the relabelled pack for %s S%02d", j.Title, j.Season))
 	return j, e.St.UpdateJob(j)
 }

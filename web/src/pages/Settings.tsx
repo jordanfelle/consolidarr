@@ -221,6 +221,12 @@ export default function SettingsPage() {
               <div><label className="label">Min files in a season</label><input className="input" type="number" value={s.minFiles} onChange={num("minFiles")} /></div>
               <div><label className="label">Cycle (minutes)</label><input className="input" type="number" value={s.cycleMinutes} onChange={num("cycleMinutes")} /></div>
               <div><label className="label">Rescan every (hours)</label><input className="input" type="number" value={s.scanHours} onChange={num("scanHours")} /></div>
+              <div><label className="label">Promo check: vision server URL</label>
+                <input className="input" type="url" placeholder="Off" value={s.screenUrl} onChange={(e) => setS({ ...s, screenUrl: e.target.value })} />
+                <div className="mt-1 text-xs text-muted">An OpenAI-compatible vision model server. Frames from new packs are checked for channel idents, promos and watermarks; a finding, or a failed check, holds the job for you. Empty = off.</div></div>
+              <div><label className="label">Promo check: model name</label>
+                <input className="input" placeholder="Server default" value={s.screenModel} onChange={(e) => setS({ ...s, screenModel: e.target.value })} /></div>
+              <div><label className="label">Promo check: timeout per frame (seconds)</label><input className="input" type="number" min={1} max={3600} value={s.screenTimeoutSec} onChange={num("screenTimeoutSec")} /></div>
               <IndexerPicker value={s.lastResortIndexers} onChange={(v) => setS({ ...s, lastResortIndexers: v })} />
             </div>
             <div className="flex flex-wrap items-center gap-2">
