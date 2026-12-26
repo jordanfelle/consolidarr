@@ -152,21 +152,22 @@ export default function Jobs() {
         })}
       </div>
       <div className="card overflow-x-auto">
-        <table className="w-full">
-          <thead><tr><th>Season</th><th>Release</th><th>Tracker</th><th>Size</th><th>Status</th><th>Detail</th><th /></tr></thead>
-          <tbody>
+        <table className="w-full max-lg:block">
+          <thead className="max-lg:hidden"><tr><th>Season</th><th>Release</th><th>Tracker</th><th>Size</th><th>Status</th><th>Detail</th></tr></thead>
+          <tbody className="max-lg:block">
             {jobs.data?.filter((j) => FILTERS.find((f) => f.id === filter)!.match(j.status)).map((j) => (
-              <tr key={j.id}>
-                <td className="whitespace-nowrap">{j.title} S{String(j.season).padStart(2, "0")}{j.kind === "dub" && <span className="pill ml-2 text-accent" title="Replacing this season with an English dub">dub</span>}{j.kind === "dub-review" && <span className="pill ml-2 text-accent" title="A dub pack the indexer numbers S01: downloaded, then left for you to check">dub, review</span>}</td>
-                <td className="max-w-xs truncate text-muted" title={j.release}>{j.release}</td>
-                <td className="whitespace-nowrap" title={j.indexer}>{tracker(j.indexer)}</td>
-                <td className="whitespace-nowrap">{j.sizeGB.toFixed(1)} GB</td>
-                <td>
+              <tr key={j.id} className="max-lg:flex max-lg:flex-wrap max-lg:items-center max-lg:py-2">
+                <td className="whitespace-nowrap max-lg:w-full max-lg:whitespace-normal">{j.title} S{String(j.season).padStart(2, "0")}{j.kind === "dub" && <span className="pill ml-2 text-accent" title="Replacing this season with an English dub">dub</span>}{j.kind === "dub-review" && <span className="pill ml-2 text-accent" title="A dub pack the indexer numbers S01: downloaded, then left for you to check">dub, review</span>}</td>
+                <td className="max-w-48 truncate text-muted max-lg:w-full max-lg:max-w-full" title={j.release}>{j.release}</td>
+                <td className="whitespace-nowrap max-lg:py-1" title={j.indexer}>{tracker(j.indexer)}</td>
+                <td className="whitespace-nowrap max-lg:py-1">{j.sizeGB.toFixed(1)} GB</td>
+                <td className="max-lg:py-1">
                   <span className={`pill ${tone[j.status] ?? ""}`}><span aria-hidden>{glyph[j.status] ?? "•"}</span>{j.status}{j.status === "downloading" ? ` ${j.progress}%` : ""}</span>
                   {j.status === "downloading" && <div className="mt-1.5 h-1 w-24 overflow-hidden rounded-full bg-accent/15"><div className="h-full rounded-full bg-accent" style={{ width: `${j.progress}%` }} /></div>}
                 </td>
-                <td className="max-w-sm text-xs text-muted">{j.message}</td>
-                <td className="space-x-2 whitespace-nowrap text-right">
+                <td className="text-xs text-muted max-lg:w-full">
+                  {j.message}
+                  <div className="mt-2 flex flex-wrap gap-2 text-slate-200">
                   {j.status === "ready" && <button className="btn btn-primary" onClick={() => approve.mutate(j.id)}>Approve</button>}
                   {heldByScreen(j) && <button className="btn btn-primary" onClick={() => setScreening(j.id)} title="See what the promo check flagged, then approve it">Review check</button>}
                   {j.kind === "dub-review" && j.status === "holding" && !heldByScreen(j) && <button className="btn btn-primary" onClick={() => setReviewing(j.id)} title="See how this pack would be imported, then approve it">Review</button>}
@@ -179,10 +180,11 @@ export default function Jobs() {
                       title="Bad pack: take it out of the queue and set the download aside (never deleted)">Reject pack</button>
                   )}
                   <button className="btn btn-danger" onClick={() => del.mutate(j.id)} title="Stop tracking (does not cancel the download or restore files)">Remove</button>
+                  </div>
                 </td>
               </tr>
             ))}
-            {jobs.data && jobs.data.filter((j) => FILTERS.find((f) => f.id === filter)!.match(j.status)).length === 0 && <tr><td colSpan={7} className="text-muted">{jobs.data.length === 0 ? "No replacements yet." : "Nothing in this state."}</td></tr>}
+            {jobs.data && jobs.data.filter((j) => FILTERS.find((f) => f.id === filter)!.match(j.status)).length === 0 && <tr><td colSpan={6} className="text-muted max-lg:block">{jobs.data.length === 0 ? "No replacements yet." : "Nothing in this state."}</td></tr>}
           </tbody>
         </table>
       </div>
