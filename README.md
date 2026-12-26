@@ -144,6 +144,25 @@ A pack held for a reason that cannot fix itself (it lacks episodes you have, has
 is in another order that titles cannot settle) is removed and blocklisted after *Reject a stuck pack after (hours)*
 (default 3) and the season is skipped for a week, so it stops occupying an in-flight slot.
 
+## Promo and watermark check (optional)
+
+A release can have a channel ident, a promo, an advert or a watermark burned into the picture, which no name, quality
+label or ffprobe result shows. Set **Settings > Promo check: vision server URL** to have frames looked at by a vision
+model before anything is deleted or imported. It is off until that URL is set.
+
+- The server must speak the OpenAI-compatible `POST <url>/v1/chat/completions` API with a base64 image
+  (tested with the llama.cpp server running Qwen2.5-VL-7B-Instruct). A model name and a per-frame timeout can be set.
+  No API key is sent.
+- One file per release group per season in the pack is sampled (the second one if there are several), at 1.5, 5, 10
+  and 15 seconds, scaled to 640x360. Only the opening is looked at.
+- A finding holds the job. **Review check** on the Replacements page shows the file, time, model answer and frame;
+  **Approve and continue** accepts it (dry run and manual approval still apply to the replacement), **Reject pack** rejects
+  it like any other held pack. A held pack is never rejected automatically.
+- If a frame cannot be read or the model cannot be reached, the job is held too. **Retry now** runs the check again.
+- It needs ffmpeg (in the Docker image) and the download directory mounted and readable, like ffprobe verification.
+- Like any hold, it cannot stop Sonarr's own completed download handling from importing a pack. Turning the setting off
+  releases held jobs on the next cycle.
+
 ## Configuration
 
 | Variable | Default | |

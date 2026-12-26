@@ -16,6 +16,10 @@ export type ReviewPlan = {
   ok: boolean; reason?: string; folder: string; skipped?: string[]; token?: string;
   files: { path: string; episode: number; title: string; why: string; packQuality: string; packLangs: string; replaces: string; fileId: number }[];
 };
+export type ScreenResult = {
+  status: "clean" | "flagged" | "error"; approved: boolean; error?: string;
+  findings: { file: string; at: number; answer: string; frame: boolean }[];
+};
 export type Job = {
   id: number; instId: number; seriesId: number; season: number; title: string; release: string;
   indexer: string; sizeGB: number; status: string; message: string; progress: number; oldFileIds: number[];
@@ -25,6 +29,7 @@ export type Settings = {
   schedulerEnabled: boolean; dryRun: boolean; autoDelete: boolean; allowUnverified: boolean; maxInflight: number; maxPackGB: number;
   minFiles: number; includeAnime: boolean; cycleMinutes: number; scanHours: number; lastResortIndexers: string[];
   remapOrders: boolean; holdRejectHours: number; dualAudio: boolean; dubMaxFiles: number; dubSearchesPerCycle: number; relabelAnimeBytes: boolean; reviewCategory?: string;
+  screenUrl: string; screenModel: string; screenTimeoutSec: number;
 };
 export type ApiKey = { id: number; name: string; prefix: string; created: number; lastUsed: number };
 export type Once = { active: boolean; limit: number; started: number; began: number; finished: number };
@@ -103,6 +108,8 @@ export const api = {
   retryImport: (a: Attention) => req<{ commandId: number }>("POST", `/attention/${a.instId}/${a.seriesId}/${a.season}/retry`),
   removePack: (a: Attention, o: { blocklist: boolean; deleteFiles: boolean; research: boolean }) =>
     req<{ removed: number; searched: boolean }>("POST", `/attention/${a.instId}/${a.seriesId}/${a.season}/remove`, o),
+  screen: (id: number) => req<ScreenResult>("GET", `/jobs/${id}/screen`),
+  screenFrameUrl: (id: number, n: number) => `/api/jobs/${id}/screen/frames/${n}`,
   reviewPlan: (id: number) => req<ReviewPlan>("GET", `/jobs/${id}/review`),
   reviewApprove: (id: number, token: string) => req<{ ok: boolean }>("POST", `/jobs/${id}/review/approve?token=${encodeURIComponent(token)}`),
   retryJob: (id: number) => req<Job>("POST", `/jobs/${id}/retry`),

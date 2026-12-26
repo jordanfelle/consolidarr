@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,8 @@ func (a *API) Routes() []route {
 		{"POST", "/api/jobs/{id}/retry", a.retryJob, false},
 		{"POST", "/api/jobs/{id}/reject", a.rejectJob, false},
 		{"POST", "/api/jobs/{id}/approve", a.approve, false},
+		{"GET", "/api/jobs/{id}/screen", a.screenResult, false},
+		{"GET", "/api/jobs/{id}/screen/frames/{n}", a.screenFrame, false},
 		{"GET", "/api/jobs/{id}/review", a.reviewPlan, false},
 		{"POST", "/api/jobs/{id}/review/approve", a.reviewApprove, false},
 		{"DELETE", "/api/jobs/{id}", a.deleteJob, false},
@@ -612,6 +615,14 @@ func (a *API) approve(w http.ResponseWriter, r *http.Request) {
 		if j.ID != id {
 			continue
 		}
+		if j.Status == "holding" && strings.HasPrefix(j.Message, "promo check:") {
+			if err := a.Eng.ApproveScreen(r.Context(), id); err != nil {
+				fail(w, 409, err.Error())
+				return
+			}
+			ok(w, map[string]bool{"ok": true})
+			return
+		}
 		if j.Status != "ready" {
 			fail(w, 409, "only verified 'ready' jobs can be approved")
 			return
@@ -629,6 +640,32 @@ func (a *API) approve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail(w, 404, "no such job")
+}
+
+// screenResult shows what the promo check found for a job.
+func (a *API) screenResult(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	res := a.Eng.Screen(id)
+	if _, err := a.St.Job(id); err != nil || res == nil {
+		fail(w, 404, "no promo check result for this job")
+		return
+	}
+	res.Fingerprint = ""
+	ok(w, res)
+}
+
+// screenFrame serves one flagged frame. It takes only numbers, so no path ever comes from the request.
+func (a *API) screenFrame(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	n, err := strconv.Atoi(r.PathValue("n"))
+	img, found := a.Eng.ScreenFrame(id, n)
+	if _, jerr := a.St.Job(id); err != nil || jerr != nil || !found {
+		fail(w, 404, "no such frame")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(img)
 }
 
 func (a *API) deleteJob(w http.ResponseWriter, r *http.Request) {
@@ -651,6 +688,15 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.MaxInflight < 1 || s.MaxInflight > 200 || s.CycleMinutes < 1 || s.ScanHours < 1 || s.MinFiles < 2 || s.MaxPackGB < 0 {
 		fail(w, 422, "maxInflight 1-200, cycleMinutes >= 1, scanHours >= 1, minFiles >= 2 and maxPackGB >= 0 (0 = no size limit) are required")
+		return
+	}
+	s.ScreenURL, s.ScreenModel = strings.TrimSpace(s.ScreenURL), strings.TrimSpace(s.ScreenModel)
+	if u, err := url.Parse(s.ScreenURL); s.ScreenURL != "" && (err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "") {
+		fail(w, 422, "screenUrl must be an http(s) URL, or empty to turn the check off")
+		return
+	}
+	if s.ScreenTimeoutSec < 1 || s.ScreenTimeoutSec > 3600 {
+		fail(w, 422, "screenTimeoutSec must be 1-3600")
 		return
 	}
 	if err := a.St.SaveSettings(s); err != nil {

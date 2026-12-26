@@ -294,6 +294,7 @@ func (e *Engine) AdvanceJob(ctx context.Context, id int64) (store.Job, error) {
 	if err != nil {
 		return job, err
 	}
+	e.forgetScreen(id) // "Retry now" runs an unapproved promo check again
 	var flipErr error
 	if job.Status == "lost" || job.Status == "failed" { // give it another go
 		func() {

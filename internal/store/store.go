@@ -221,11 +221,14 @@ type Settings struct {
 	DubMaxFiles         int      `json:"dubMaxFiles"`         // skip seasons with more files than this when looking for a dub (0 = no limit)
 	ReviewCategory      string   `json:"reviewCategory"`      // qBittorrent category a relabelled pack is parked in (no arr watches it); empty = consolidarr-review
 	RelabelAnimeBytes   bool     `json:"relabelAnimeBytes"`   // take AnimeBytes dual-audio packs numbered S01 for a later season published after it aired
+	ScreenURL           string   `json:"screenUrl"`           // vision model server for the promo/watermark check; empty = no check
+	ScreenModel         string   `json:"screenModel"`         // model name sent to it (optional)
+	ScreenTimeoutSec    int      `json:"screenTimeoutSec"`    // per model request
 }
 
 func DefaultSettings() Settings {
 	return Settings{DryRun: true, AutoDelete: true, MaxInflight: 4, MaxPackGB: 60, MinFiles: 3,
-		CycleMinutes: 3, ScanHours: 6, LastResort: []string{"torrentleech"}, RemapOrders: true, HoldRejectHours: 3}
+		CycleMinutes: 3, ScanHours: 6, LastResort: []string{"torrentleech"}, RemapOrders: true, HoldRejectHours: 3, ScreenTimeoutSec: 120}
 }
 
 func (s *Store) Settings() Settings {

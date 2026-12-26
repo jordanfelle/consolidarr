@@ -48,6 +48,7 @@ type verdict struct {
 	Expected    int
 	ExpectedEps []int // the episode numbers that must have a new file for the season to count as replaced
 	At          time.Time
+	Screen      []screenFile // the files an import would bring in, for the promo check
 }
 
 // ownedItems returns the queue items that belong to this job. A season can have unrelated grabs in Sonarr's
@@ -161,7 +162,7 @@ func inExtras(path, folder string) bool {
 }
 
 func (e *Engine) verify(ctx context.Context, inst store.Instance, c *sonarr.Client, set store.Settings, j *store.Job, mine []sonarr.QueueItem) verdict {
-	v := e.verifyNow(ctx, inst, c, set, j, mine)
+	v := e.screenGate(ctx, inst, set, j, e.verifyNow(ctx, inst, c, set, j, mine))
 	v.At = time.Now() // fresh as of when the checks finished, so only a real wait behind another season makes it stale
 	return v
 }
@@ -183,6 +184,10 @@ func (e *Engine) verifyNow(ctx context.Context, inst store.Instance, c *sonarr.C
 	byPath := map[string]sonarr.ManualImportItem{}
 	packByPath := map[string][]int{} // importable file -> the episode numbers Sonarr would file it under
 	for _, it := range items {
+		// Every season's importable files are screened, not only this job's: the import takes the whole folder.
+		if (it.Series.ID == 0 || it.Series.ID == j.SeriesID) && (folder == "" || insideFolder(it.Path, folder)) && rejectionOK(it) && !inExtras(it.Path, folder) {
+			v.Screen = append(v.Screen, screenFile{Path: it.Path, Season: it.SeasonNumber, Group: it.ReleaseGroup})
+		}
 		// Only files Sonarr itself would consider importing and that sit in the release proper: a sample, an unknown
 		// series, an unparseable file or anything under an extras folder is never a stand-in for one of your episodes.
 		if (it.Series.ID == 0 || it.Series.ID == j.SeriesID) && (folder == "" || insideFolder(it.Path, folder)) && rejectionOK(it) && !inExtras(it.Path, folder) {
@@ -290,6 +295,10 @@ func (e *Engine) verifyNow(ctx context.Context, inst store.Instance, c *sonarr.C
 			if rv.State == "ok" {
 				if h := audioGate(inst, rv, mappedEpisodes(plan.Files, eps), requiredEnglish(protected, rv.ExpectedEps, isDub(j.Kind)), isDub(j.Kind)); h != nil {
 					return *h
+				}
+				rv.Screen = nil // a mapped import takes only the mapped files
+				for p := range plan.Files {
+					rv.Screen = append(rv.Screen, screenFile{Path: p, Season: j.Season, Group: byPath[p].ReleaseGroup})
 				}
 			}
 			return rv

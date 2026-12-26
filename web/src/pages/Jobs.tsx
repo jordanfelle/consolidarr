@@ -66,10 +66,56 @@ function ReviewDialog({ id, onClose }: { id: number; onClose: () => void }) {
   );
 }
 
+// A job held by the promo/watermark check says so at the start of its message.
+const heldByScreen = (j: { status: string; message: string }) => j.status === "holding" && j.message.startsWith("promo check:");
+
+// ScreenDialog shows what the promo/watermark check flagged and lets the human accept it.
+function ScreenDialog({ id, onClose }: { id: number; onClose: () => void }) {
+  const qc = useQueryClient();
+  const res = useQuery({ queryKey: ["screen", id], queryFn: () => api.screen(id), retry: false, gcTime: 0 });
+  const approve = useMutation({
+    mutationFn: () => api.approve(id),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["jobs"] }); onClose(); },
+  });
+  const r = res.data;
+  return (
+    <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+      <div className="card max-h-[90vh] w-full max-w-3xl space-y-3 overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
+        <div className="text-lg font-semibold">Promo and watermark check</div>
+        {res.isLoading && <div className="text-muted">Loading…</div>}
+        {res.error && <div className="text-sm text-bad">{(res.error as Error).message}</div>}
+        {r?.status === "error" && <div className="text-sm text-warn">The check could not be completed: {r.error}</div>}
+        {r && r.findings.length > 0 && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {r.findings.map((f, n) => (
+              <figure key={n} className="space-y-1">
+                {f.frame && <img className="w-full rounded" src={api.screenFrameUrl(id, n)} alt={`Frame at ${f.at} seconds`} />}
+                <figcaption className="text-xs text-muted">
+                  <div className="truncate" title={f.file}>{f.file.split("/").pop()} at {f.at}s</div>
+                  <div className="text-warn">{f.answer}</div>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        )}
+        <div className="text-sm text-muted">
+          Approving accepts this and lets the job continue; dry run and manual approval of the replacement still apply. To refuse the pack, close this and use Reject pack.
+        </div>
+        {approve.error && <div className="text-sm text-bad">{(approve.error as Error).message}</div>}
+        <div className="flex justify-end gap-2">
+          <button className="btn" onClick={onClose}>Close</button>
+          <button className="btn btn-primary" disabled={!r || approve.isPending} onClick={() => approve.mutate()}>Approve and continue</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function Jobs() {
   const qc = useQueryClient();
   const [filter, setFilter] = useState("all");
   const [reviewing, setReviewing] = useState<number | null>(null);
+  const [screening, setScreening] = useState<number | null>(null);
   const jobs = useQuery({ queryKey: ["jobs", false], queryFn: () => api.jobs(false), refetchInterval: 10000 });
   const refresh = () => qc.invalidateQueries({ queryKey: ["jobs"] });
   const approve = useMutation({ mutationFn: api.approve, onSuccess: refresh });
@@ -116,7 +162,8 @@ export default function Jobs() {
                 <td className="max-w-sm text-xs text-muted">{j.message}</td>
                 <td className="space-x-2 whitespace-nowrap text-right">
                   {j.status === "ready" && <button className="btn btn-primary" onClick={() => approve.mutate(j.id)}>Approve</button>}
-                  {j.kind === "dub-review" && j.status === "holding" && <button className="btn btn-primary" onClick={() => setReviewing(j.id)} title="See how this pack would be imported, then approve it">Review</button>}
+                  {heldByScreen(j) && <button className="btn btn-primary" onClick={() => setScreening(j.id)} title="See what the promo check flagged, then approve it">Review check</button>}
+                  {j.kind === "dub-review" && j.status === "holding" && !heldByScreen(j) && <button className="btn btn-primary" onClick={() => setReviewing(j.id)} title="See how this pack would be imported, then approve it">Review</button>}
                   {["holding", "lost", "failed", "ready"].includes(j.status) && !wasRejected(j.message) && (
                     <button className="btn" disabled={retry.isPending} onClick={() => retry.mutate(j.id)} title="Re-check this job now instead of waiting for the next cycle">Retry now</button>
                   )}
@@ -133,6 +180,7 @@ export default function Jobs() {
           </tbody>
         </table>
       </div>
+      {screening !== null && <ScreenDialog id={screening} onClose={() => setScreening(null)} />}
       {reviewing !== null && <ReviewDialog id={reviewing} onClose={() => setReviewing(null)} />}
     </div>
   );

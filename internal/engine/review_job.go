@@ -161,6 +161,9 @@ func (e *Engine) advanceReview(ctx context.Context, inst store.Instance, c *sona
 		how = "its file names say it is this season (" + detail + ")"
 	}
 	msg := fmt.Sprintf("awaiting your review: %s. Nothing has been imported or deleted. Check it, then import it in Sonarr (Manual Import onto this season) or reject it here. Folder: %s", how, tr.ContentPath)
+	if r := e.Screen(j.ID); set.ScreenURL != "" && r.pending() {
+		msg = r.message()
+	}
 	if j.Status != "holding" || j.Message != msg {
 		j.Status, j.Message = "holding", msg
 		e.St.Event("warn", label+": "+msg)

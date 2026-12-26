@@ -242,6 +242,11 @@ func (e *Engine) PlanReview(ctx context.Context, inst store.Instance, j store.Jo
 	sort.Ints(nums)
 	v = verdict{State: "ok", Mapping: mapping, OutputPath: tr.ContentPath, Probed: len(mapping), Expected: len(nums), ExpectedEps: nums,
 		Message: fmt.Sprintf("%d files onto the episodes their names identify", len(mapping)), At: time.Now()}
+	for _, it := range items {
+		if _, ok := mapping[it.Path]; ok {
+			v.Screen = append(v.Screen, screenFile{Path: it.Path, Season: j.Season, Group: it.ReleaseGroup})
+		}
+	}
 	if h := audioGate(inst, v, packByPath, required, true); h != nil {
 		return fail("%s", h.Message)
 	}
@@ -275,6 +280,16 @@ func (e *Engine) ApproveReview(ctx context.Context, inst store.Instance, j0 stor
 	}
 	if token == "" || token != plan.Token {
 		return stateErr("the pack or the season changed since you looked at it; review it again")
+	}
+	switch v = e.screenGate(ctx, inst, e.St.Settings(), &j, v); v.State {
+	case "retry":
+		return stateErr("the promo check was interrupted; try again")
+	case "hold":
+		j.Message = v.Message
+		if err := e.St.UpdateJob(j); err != nil {
+			return err
+		}
+		return stateErr("%s", v.Message)
 	}
 	c := client(inst)
 	queue, err := c.Queue(ctx, time.Minute)
