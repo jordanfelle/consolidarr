@@ -43,10 +43,18 @@ type Engine struct {
 	errSince map[int64]time.Time // job id -> when Sonarr first failed the "did Sonarr import it" check, in a row
 	runNow   chan struct{}
 	Healthy  map[int64]string // instance id -> "" (ok) or reason
+
+	screenActive sync.Map       // job id -> a promo check worker is running
+	screenSlot   chan struct{}  // one worker at a time talks to the model
+	screenWG     sync.WaitGroup // running workers
+	screenCtx    context.Context
+	screenStop   context.CancelFunc
 }
 
 func New(st *store.Store) *Engine {
-	return &Engine{St: st, scanning: map[int64]bool{}, errSince: map[int64]time.Time{}, runNow: make(chan struct{}, 1), Healthy: map[int64]string{}}
+	ctx, stop := context.WithCancel(context.Background())
+	return &Engine{St: st, scanning: map[int64]bool{}, errSince: map[int64]time.Time{}, runNow: make(chan struct{}, 1), Healthy: map[int64]string{},
+		screenSlot: make(chan struct{}, 1), screenCtx: ctx, screenStop: stop}
 }
 
 func client(i store.Instance) *sonarr.Client { return sonarr.New(i.URL, i.APIKey) }
@@ -469,7 +477,10 @@ func (e *Engine) logResume() {
 }
 
 // Drain begins shutdown: no replacement may start deleting from here on. Start also calls it when its context ends.
-func (e *Engine) Drain() { e.draining.Store(true) }
+func (e *Engine) Drain() {
+	e.draining.Store(true)
+	e.stopScreens()
+}
 
 // WaitIdle blocks until no replacement is between its first database write and the import being started, or the
 // timeout passes. A shutdown calls it for a few seconds as a courtesy so a clean stop usually lands between
@@ -840,6 +851,7 @@ func (e *Engine) markImportedBySonarr(ctx context.Context, inst store.Instance, 
 		e.St.Event("error", fmt.Sprintf("could not mark %s S%02d done: %v", j.Title, j.Season, err))
 		return err
 	}
+	e.clearScreen(j.ID)
 	e.St.Event("info", fmt.Sprintf("done %s S%02d: %s", j.Title, j.Season, j.Message))
 	e.rescanSeries(ctx, inst, j.SeriesID)
 	e.RunNow() // Sonarr finished the season itself: let the jobs queued behind it go now
@@ -1161,12 +1173,19 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		e.finishImport(ctx, inst, c, &j, queue)
 		return
 	}
+	if p := e.parking(j.ID); p != nil && j.Kind != kindReview {
+		e.advanceParked(ctx, inst, set, &j, *p)
+		return
+	}
 	if j.Kind == kindReview && e.Qbit != nil {
 		e.advanceReview(ctx, inst, c, set, j, queue)
 		return
 	}
 	mine := ownedItems(queue, &j)
 	if len(mine) == 0 {
+		if e.justUnparked(j.ID) {
+			return
+		}
 		if time.Since(time.Unix(j.Created, 0)) > 30*time.Minute {
 			// A verified ("ready") job waiting for approval can also find its pack gone because Sonarr imported it
 			// itself (a quality upgrade it accepts on its own); that closes the job. A ready job is never written off as
@@ -1187,6 +1206,7 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 				// The pack left Sonarr's queue while waiting for a human: they imported it by hand, or removed it. Either
 				// way consolidarr touched nothing, so it is neither "lost" nor retried straight away.
 				j.Status, j.Message = "done", "the pack left Sonarr's queue while awaiting review (imported by hand or removed); nothing was deleted by us"
+				e.clearScreen(j.ID)
 				e.St.Skip(skipKey(j.InstID, j.SeriesID, j.Season), reviewBackOff, "reviewed")
 				e.St.Skip("dub:"+skipKey(j.InstID, j.SeriesID, j.Season), reviewBackOff, "reviewed")
 				e.St.Event("info", label+": "+j.Message)
@@ -1242,6 +1262,9 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		return
 	case "hold":
 		j.Status, j.Message = "holding", v.Message
+		if v.Screened {
+			j.Message += e.parkScreened(ctx, set, &j)
+		}
 		if e.holdExpired(&j, boundID, v.Kind, set) {
 			// A rejected dual-audio pack is blocklisted, so a few hours later the search finds the next best one; a dub
 			// has often several candidates (some of them another series' pack that Sonarr's matcher let through).
@@ -1257,6 +1280,9 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		}
 	default:
 		e.St.SetKV(holdKey(j.ID), "")
+		if e.Screen(j.ID) != nil {
+			set = e.St.Settings() // the check took a while: dry run or automatic deletion may have been changed meanwhile
+		}
 		switch {
 		case set.DryRun || !set.AutoDelete:
 			j.Status, j.Message = "ready", fmt.Sprintf("verified %d files and episode coverage; waiting for manual approval or dry run is on", v.Probed)

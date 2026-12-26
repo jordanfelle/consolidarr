@@ -256,6 +256,9 @@ func (s *Store) SetKV(k, v string) {
 	_, _ = s.Exec(`insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v`, k, v)
 }
 
+// DeleteKV removes a key.
+func (s *Store) DeleteKV(k string) { _, _ = s.Exec(`delete from kv where k=?`, k) }
+
 func (s *Store) Event(level, msg string) {
 	_, _ = s.Exec(`insert into events(ts,level,msg) values(?,?,?)`, time.Now().Unix(), level, msg)
 	_, _ = s.Exec(`delete from events where id < (select max(id) from events) - 5000`)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"image/jpeg"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -30,5 +31,13 @@ func TestExtractFrame(t *testing.T) {
 	}
 	if _, err := extractFrame(context.Background(), store.Instance{}, p, 15); err == nil {
 		t.Fatal("a frame past the end must be an error")
+	}
+	// A playlist named like a video must not make ffmpeg open what it lists.
+	list := filepath.Join(filepath.Dir(p), "list.mkv")
+	if err := os.WriteFile(list, []byte("ffconcat version 1.0\nfile clip.mkv\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractFrame(context.Background(), store.Instance{}, list, 1.5); err == nil {
+		t.Fatal("a concat list was followed")
 	}
 }

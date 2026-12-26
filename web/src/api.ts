@@ -17,7 +17,7 @@ export type ReviewPlan = {
   files: { path: string; episode: number; title: string; why: string; packQuality: string; packLangs: string; replaces: string; fileId: number }[];
 };
 export type ScreenResult = {
-  status: "clean" | "flagged" | "error"; approved: boolean; error?: string;
+  status: "running" | "clean" | "flagged" | "error"; approved: boolean; error?: string; fingerprint: string;
   findings: { file: string; at: number; answer: string; frame: boolean }[];
 };
 export type Job = {
@@ -91,6 +91,7 @@ export const api = {
     withForce((force) => req("POST", `/seasons/${s.instId}/${s.seriesId}/${s.season}/grab`, { guid: c.guid, force })),
   jobs: (active = false) => req<Job[]>("GET", "/jobs" + (active ? "?active=1" : "")),
   approve: (id: number) => req("POST", `/jobs/${id}/approve`),
+  approveScreen: (id: number, shown: string) => req("POST", `/jobs/${id}/approve?screen=${encodeURIComponent(shown)}`),
   deleteJob: (id: number) => withForce((force) => req("DELETE", `/jobs/${id}${force ? "?force=1" : ""}`)),
   settings: () => req<Settings>("GET", "/settings"),
   saveSettings: (s: Settings) => req<Settings>("PUT", "/settings", s),

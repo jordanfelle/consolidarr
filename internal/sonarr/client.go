@@ -332,9 +332,15 @@ func (c *Client) EpisodeFiles(ctx context.Context, seriesID int) (out []EpisodeF
 // that was sent to the download client together with the download's id, which is how a queue item whose title was
 // rewritten on the way (the client or Sonarr renames it) is tied back to the release we asked for.
 type HistoryItem struct {
+	ID          int    `json:"id"`
 	EventType   string `json:"eventType"`
 	SourceTitle string `json:"sourceTitle"`
 	DownloadID  string `json:"downloadId"`
+}
+
+// MarkFailed marks a grab as failed, which blocklists its release.
+func (c *Client) MarkFailed(ctx context.Context, historyID int) error {
+	return c.do(ctx, "POST", fmt.Sprintf("/history/failed/%d", historyID), nil, nil, time.Minute)
 }
 
 func (c *Client) GrabbedHistory(ctx context.Context, seriesID, season int) (out []HistoryItem, err error) {

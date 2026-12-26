@@ -48,6 +48,7 @@ type fakeSonarr struct {
 	queueItems    []map[string]any // what GET /queue reports (default: empty)
 	history       []map[string]any // what GET /history/series reports (default: empty)
 	historyCalls  atomic.Int32
+	failed        atomic.Int32 // the history entry marked as failed
 	failHistory   bool
 	manualQueries []string // raw query of every manualimport request
 	packEps       []int    // episodes the finished download contains
@@ -273,6 +274,10 @@ func newFake(packEps []int) *fakeSonarr {
 			return
 		}
 		js(w, map[string]any{"records": []any{}})
+	})
+	mux.HandleFunc("POST /api/v3/history/failed/{id}", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.PathValue("id"))
+		f.failed.Store(int32(n))
 	})
 	mux.HandleFunc("GET /api/v3/history/series", func(w http.ResponseWriter, r *http.Request) {
 		f.historyCalls.Add(1)

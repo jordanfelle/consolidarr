@@ -155,13 +155,22 @@ model before anything is deleted or imported. It is off until that URL is set.
   No API key is sent.
 - One file per release group per season in the pack is sampled (the second one if there are several), at 1.5, 5, 10
   and 15 seconds, scaled to 640x360. Only the opening is looked at.
+- An answer counts only if it starts with the letter A, B, C or D. Anything else is treated as a failure.
+- The check runs in the background, one job at a time, with at most 20 minutes per attempt. The job shows as held
+  while it runs, and frames already judged are not asked again after a restart or a retry.
+- While a pack is being checked or held, its torrent is moved to the review category, which your Sonarr must not use,
+  so Sonarr cannot import it by itself. It is moved back when the check passes, and this happens in dry run too. This
+  needs qBittorrent access (`CONSOLIDARR_QBIT_URL`). Without it, or if the move fails, the hold message and a warning
+  event say that Sonarr may import the pack. Sonarr can also import a download before consolidarr has first seen it
+  finish.
 - A finding holds the job. **Review check** on the Replacements page shows the file, time, model answer and frame;
-  **Approve and continue** accepts it (dry run and manual approval still apply to the replacement), **Reject pack** rejects
-  it like any other held pack. A held pack is never rejected automatically.
-- If a frame cannot be read or the model cannot be reached, the job is held too. **Retry now** runs the check again.
+  **Approve and continue** accepts exactly the findings shown (dry run and manual approval still apply to the
+  replacement), **Reject pack** rejects it like any other held pack. A parked torrent that is rejected, or whose job
+  is deleted, is kept and moved to its seed category. A held pack is never rejected automatically.
+- If a frame cannot be read or the model cannot be reached, the job is held too, and the check is retried after 1
+  minute, then at doubling intervals up to 6 hours. **Retry now** runs it again at once.
 - It needs ffmpeg (in the Docker image) and the download directory mounted and readable, like ffprobe verification.
-- Like any hold, it cannot stop Sonarr's own completed download handling from importing a pack. Turning the setting off
-  releases held jobs on the next cycle.
+- Turning the setting off releases held jobs on the next cycle.
 
 ## Configuration
 

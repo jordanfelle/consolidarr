@@ -281,10 +281,7 @@ func (e *Engine) ApproveReview(ctx context.Context, inst store.Instance, j0 stor
 	if token == "" || token != plan.Token {
 		return stateErr("the pack or the season changed since you looked at it; review it again")
 	}
-	switch v = e.screenGate(ctx, inst, e.St.Settings(), &j, v); v.State {
-	case "retry":
-		return stateErr("the promo check was interrupted; try again")
-	case "hold":
+	if v = e.screenGate(inst, e.St.Settings(), &j, v); v.State == "hold" {
 		j.Message = v.Message
 		if err := e.St.UpdateJob(j); err != nil {
 			return err

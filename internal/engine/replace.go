@@ -49,6 +49,7 @@ type verdict struct {
 	ExpectedEps []int // the episode numbers that must have a new file for the season to count as replaced
 	At          time.Time
 	Screen      []screenFile // the files an import would bring in, for the promo check
+	Screened    bool         // held by the promo check
 }
 
 // ownedItems returns the queue items that belong to this job. A season can have unrelated grabs in Sonarr's
@@ -162,9 +163,9 @@ func inExtras(path, folder string) bool {
 }
 
 func (e *Engine) verify(ctx context.Context, inst store.Instance, c *sonarr.Client, set store.Settings, j *store.Job, mine []sonarr.QueueItem) verdict {
-	v := e.screenGate(ctx, inst, set, j, e.verifyNow(ctx, inst, c, set, j, mine))
+	v := e.verifyNow(ctx, inst, c, set, j, mine)
 	v.At = time.Now() // fresh as of when the checks finished, so only a real wait behind another season makes it stale
-	return v
+	return e.screenGate(inst, set, j, v)
 }
 
 func (e *Engine) verifyNow(ctx context.Context, inst store.Instance, c *sonarr.Client, set store.Settings, j *store.Job, mine []sonarr.QueueItem) verdict {
@@ -551,6 +552,7 @@ func (e *Engine) finishImport(ctx context.Context, inst store.Instance, c *sonar
 	}
 	if len(want) > 0 && got >= len(want) { // with nothing known to wait for, only the age checks below can end the job
 		j.Status, j.Message = "done", fmt.Sprintf("%d episodes imported", got)
+		e.clearScreen(j.ID)
 		e.St.Skip(skipKey(j.InstID, j.SeriesID, j.Season), 30*24*time.Hour, "done")
 		_ = e.St.UpdateJob(*j)
 		if j.Kind == kindReview {

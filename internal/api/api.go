@@ -616,7 +616,7 @@ func (a *API) approve(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if j.Status == "holding" && strings.HasPrefix(j.Message, "promo check:") {
-			if err := a.Eng.ApproveScreen(r.Context(), id); err != nil {
+			if err := a.Eng.ApproveScreen(r.Context(), id, r.URL.Query().Get("screen")); err != nil {
 				fail(w, 409, err.Error())
 				return
 			}
@@ -650,7 +650,8 @@ func (a *API) screenResult(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "no promo check result for this job")
 		return
 	}
-	res.Fingerprint = ""
+	res.Fingerprint = res.Token() // what an approval must quote back
+	res.Samples, res.Title, res.Done, res.Attempts, res.RetryAt = nil, "", nil, 0, 0
 	ok(w, res)
 }
 
@@ -670,7 +671,7 @@ func (a *API) screenFrame(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) deleteJob(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err := a.St.DeleteJob(id, r.URL.Query().Get("force") == "1"); err != nil {
+	if err := a.Eng.DeleteJob(r.Context(), id, r.URL.Query().Get("force") == "1"); err != nil {
 		if errors.Is(err, store.ErrJobBusy) || errors.Is(err, store.ErrJobNeedsForce) {
 			fail(w, 409, err.Error())
 			return

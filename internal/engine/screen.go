@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jordanfelle/consolidarr/internal/store"
 )
@@ -44,6 +45,14 @@ const (
 	screenDefaultTimeout = 120 * time.Second // per model request
 	screenFrameTimeout   = time.Minute
 	screenMaxFrames      = 24 // frame images kept per job
+	screenFormats        = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpegts,mpeg,avi,asf,flv,ogg"
+	screenNote           = " | " // separates the finding from where the torrent is
+)
+
+var (
+	screenJobTimeout = 20 * time.Minute // one attempt at all of a job's frames
+	screenRetryBase  = time.Minute      // after a failure, doubling up to screenRetryMax
+	screenRetryMax   = 6 * time.Hour
 )
 
 var screenTimes = []float64{1.5, 5, 10, 15}
@@ -56,21 +65,36 @@ type ScreenFinding struct {
 	Frame  bool    `json:"frame"` // the frame image was kept
 }
 
-// ScreenResult is the stored outcome of a job's check.
+// ScreenResult is the stored state of a job's check.
 type ScreenResult struct {
-	Status      string          `json:"status"` // clean, flagged or error
+	Status      string          `json:"status"` // running, clean, flagged or error
 	Approved    bool            `json:"approved"`
 	Error       string          `json:"error,omitempty"`
 	Findings    []ScreenFinding `json:"findings"`
-	Fingerprint string          `json:"fingerprint,omitempty"` // of the model settings and the sampled files
+	Fingerprint string          `json:"fingerprint,omitempty"` // stored: of the model settings and sampled files; served: of what is shown
+	Samples     []string        `json:"samples,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	Done        map[string]bool `json:"done,omitempty"` // frames already judged, so a restart or retry carries on
+	Attempts    int             `json:"attempts,omitempty"`
+	RetryAt     int64           `json:"retryAt,omitempty"`
 }
 
 func (r *ScreenResult) pending() bool { return r != nil && !r.Approved && r.Status != "clean" }
 
+// Token identifies exactly what a user is shown, so an approval cannot apply to findings they never saw.
+func (r *ScreenResult) Token() string {
+	b, _ := json.Marshal([]any{r.Fingerprint, r.Status, r.Error, r.Findings, r.Attempts})
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
 func (r *ScreenResult) message() string {
 	const next = ". Nothing was imported or deleted. Check it, then approve to continue or reject the pack"
-	if r.Status == "error" {
-		return screenMessage + "could not be completed (" + r.Error + ")" + next + "; Retry now runs the check again"
+	switch r.Status {
+	case "running":
+		return screenMessage + "still running. Nothing was imported or deleted; the job carries on by itself if nothing is found"
+	case "error":
+		return screenMessage + "could not be completed (" + r.Error + ")" + next + "; it is also retried by itself, and Retry now does so at once"
 	}
 	var parts []string
 	for _, f := range r.Findings[:min(len(r.Findings), 3)] {
@@ -89,7 +113,7 @@ type screenFile struct {
 func screenKey(id int64) string             { return fmt.Sprintf("screen:%d", id) }
 func screenFrameKey(id int64, n int) string { return fmt.Sprintf("screenframe:%d:%d", id, n) }
 
-// Screen returns the stored result of a job's check, or nil when it has none.
+// Screen returns the stored state of a job's check, or nil when it has none.
 func (e *Engine) Screen(id int64) *ScreenResult {
 	var r ScreenResult
 	if json.Unmarshal([]byte(e.St.KV(screenKey(id))), &r) != nil || r.Status == "" {
@@ -112,17 +136,39 @@ func (e *Engine) saveScreen(id int64, r *ScreenResult) {
 	e.St.SetKV(screenKey(id), string(b))
 }
 
-// forgetScreen drops an unapproved result so that "Retry now" checks again.
-func (e *Engine) forgetScreen(id int64) {
-	defer e.jobMu.lock(id)()
-	if r := e.Screen(id); r != nil && !r.Approved {
-		e.St.SetKV(screenKey(id), "")
+// clearScreen removes everything the check stored for a job that is finished, rejected or deleted.
+func (e *Engine) clearScreen(id int64) {
+	e.St.DeleteKV(screenKey(id))
+	e.St.DeleteKV(screenParkKey(id))
+	e.St.DeleteKV(screenUnparkKey(id))
+	e.clearFrames(id)
+}
+
+func (e *Engine) clearFrames(id int64) {
+	for i := range screenMaxFrames {
+		e.St.DeleteKV(screenFrameKey(id, i))
 	}
 }
 
+// forgetScreen restarts an unapproved, finished check so that "Retry now" checks again. An error keeps the frames
+// already judged.
+func (e *Engine) forgetScreen(id int64) {
+	defer e.jobMu.lock(id)()
+	r := e.Screen(id)
+	if r == nil || r.Approved || r.Status == "clean" || r.Status == "running" {
+		return
+	}
+	if r.Status == "flagged" {
+		r.Done, r.Findings = nil, []ScreenFinding{}
+	}
+	r.Status, r.Error, r.RetryAt = "running", "", 0
+	e.saveScreen(id, r)
+}
+
 // ApproveScreen records that the user accepts what the check found (or that it could not run) and lets the job go on
-// under the usual rules: dry run and manual approval still apply to the replacement itself.
-func (e *Engine) ApproveScreen(ctx context.Context, id int64) error {
+// under the usual rules: dry run and manual approval still apply to the replacement itself. token must be the one
+// served with the findings the user looked at.
+func (e *Engine) ApproveScreen(ctx context.Context, id int64, token string) error {
 	err := func() error {
 		defer e.jobMu.lock(id)()
 		j, err := e.St.Job(id)
@@ -132,6 +178,12 @@ func (e *Engine) ApproveScreen(ctx context.Context, id int64) error {
 		r := e.Screen(id)
 		if j.Status != "holding" || !r.pending() {
 			return errors.New("this job is not waiting on the promo check")
+		}
+		if r.Status == "running" {
+			return errors.New("the promo check is still running; look again when it has finished")
+		}
+		if token != r.Token() {
+			return errors.New("the findings changed since you looked at them; review them again")
 		}
 		r.Approved = true
 		e.saveScreen(id, r)
@@ -151,9 +203,9 @@ func (e *Engine) ApproveScreen(ctx context.Context, id int64) error {
 	return nil
 }
 
-// screenGate turns an "ok" verdict into a hold when the check is enabled and has a finding, or could not be made, that
-// the user has not approved.
-func (e *Engine) screenGate(ctx context.Context, inst store.Instance, set store.Settings, j *store.Job, v verdict) verdict {
+// screenGate turns an "ok" verdict into a hold while the check is enabled and has not passed: still running, with a
+// finding, or failed. It never calls the model itself; that happens in a background worker.
+func (e *Engine) screenGate(inst store.Instance, set store.Settings, j *store.Job, v verdict) verdict {
 	if set.ScreenURL == "" || v.State != "ok" {
 		return v
 	}
@@ -161,31 +213,176 @@ func (e *Engine) screenGate(ctx context.Context, inst store.Instance, set store.
 	fp := screenFingerprint(inst, set, samples)
 	r := e.Screen(j.ID)
 	if r == nil || r.Fingerprint != fp {
-		var frames [][]byte
-		r, frames = runScreen(ctx, inst, set, j.Title, samples)
-		if ctx.Err() != nil { // shutting down or the request was cancelled: that says nothing about the pack
-			v.State, v.Message = "retry", ""
-			return v
-		}
-		r.Fingerprint = fp
-		for i := 0; i < screenMaxFrames; i++ {
-			img := ""
-			if i < len(frames) {
-				img = base64.StdEncoding.EncodeToString(frames[i])
-			}
-			if img != "" || e.St.KV(screenFrameKey(j.ID, i)) != "" {
-				e.St.SetKV(screenFrameKey(j.ID, i), img)
-			}
-		}
+		e.clearFrames(j.ID)
+		r = &ScreenResult{Status: "running", Findings: []ScreenFinding{}, Fingerprint: fp, Samples: samples, Title: j.Title}
 		e.saveScreen(j.ID, r)
-		if r.pending() {
-			e.St.Event("warn", fmt.Sprintf("%s S%02d: %s", j.Title, j.Season, r.message()))
-		}
 	}
 	if r.pending() {
-		v.State, v.Kind, v.Message = "hold", holdOther, r.message() // holdOther: never auto-rejected
+		e.resumeScreen(inst, set, j.ID, r)
+		v.State, v.Kind, v.Message, v.Screened = "hold", holdOther, r.message(), true // holdOther: never auto-rejected
 	}
 	return v
+}
+
+// resumeScreen (re)starts the worker of an unfinished check: a new one, one interrupted by a restart, or a failed one
+// whose backoff has passed. The caller holds the job's lock.
+func (e *Engine) resumeScreen(inst store.Instance, set store.Settings, id int64, r *ScreenResult) {
+	if r.Approved {
+		return
+	}
+	if r.Status == "error" && time.Now().Unix() >= r.RetryAt {
+		r.Status, r.Error = "running", ""
+		e.saveScreen(id, r)
+	}
+	if r.Status != "running" || e.draining.Load() {
+		return
+	}
+	if _, busy := e.screenActive.LoadOrStore(id, true); busy {
+		return
+	}
+	e.screenWG.Add(1)
+	go e.screenWorker(inst, set, id, r.Fingerprint)
+}
+
+// screenWorker judges the remaining frames of one job. Model calls run without any job lock; the lock is taken to
+// read and to save each step, and the worker stops as soon as the job or its check is no longer the one it started on.
+func (e *Engine) screenWorker(inst store.Instance, set store.Settings, id int64, fp string) {
+	defer e.screenWG.Done()
+	defer e.RunNow()
+	defer e.screenActive.Delete(id)
+	select {
+	case e.screenSlot <- struct{}{}: // one model server: one job at a time
+		defer func() { <-e.screenSlot }()
+	case <-e.screenCtx.Done():
+		return
+	}
+	ctx, cancel := context.WithTimeout(e.screenCtx, screenJobTimeout)
+	defer cancel()
+	for {
+		path, at, ok := e.nextFrame(id, fp)
+		if !ok {
+			return
+		}
+		var img []byte
+		var answer string
+		err := ctx.Err()
+		if err == nil {
+			if img, err = frameFn(ctx, inst, e.screenPath(ctx, id, path), at); err != nil {
+				err = fmt.Errorf("could not read a frame of %s at %gs: %w", filepath.Base(path), at, err)
+			} else if answer, err = classifyFrame(ctx, set, img); err != nil {
+				err = fmt.Errorf("the vision model failed on %s at %gs: %w", filepath.Base(path), at, err)
+			}
+		}
+		if e.screenCtx.Err() != nil { // shutting down says nothing about the pack
+			return
+		}
+		if ctx.Err() != nil {
+			err = fmt.Errorf("the check took longer than %s", screenJobTimeout)
+		}
+		if !e.saveFrame(id, fp, path, at, img, answer, err) {
+			return
+		}
+	}
+}
+
+func frameID(path string, at float64) string { return fmt.Sprintf("%s|%g", path, at) }
+
+// liveScreen returns the job and its check when a worker for fingerprint fp still has something to do. The caller
+// holds the job's lock.
+func (e *Engine) liveScreen(id int64, fp string) (store.Job, *ScreenResult) {
+	j, err := e.St.Job(id)
+	r := e.Screen(id)
+	if err != nil || r == nil || r.Approved || r.Status != "running" || r.Fingerprint != fp {
+		return j, nil
+	}
+	switch j.Status {
+	case "done", "failed", "lost", "importing":
+		return j, nil
+	}
+	return j, r
+}
+
+// nextFrame picks the next frame to judge, finishing the check when there is none.
+func (e *Engine) nextFrame(id int64, fp string) (string, float64, bool) {
+	defer e.jobMu.lock(id)()
+	j, r := e.liveScreen(id, fp)
+	if r == nil {
+		return "", 0, false
+	}
+	if len(r.Samples) == 0 {
+		e.finishScreen(j, r, errors.New("there is no file to sample"))
+		return "", 0, false
+	}
+	for _, p := range r.Samples {
+		for _, at := range screenTimes {
+			if !r.Done[frameID(p, at)] {
+				return p, at, true
+			}
+		}
+	}
+	e.finishScreen(j, r, nil)
+	return "", 0, false
+}
+
+// saveFrame records one judged frame, or the failure that ends this attempt. It reports whether to carry on.
+func (e *Engine) saveFrame(id int64, fp, path string, at float64, img []byte, answer string, err error) bool {
+	defer e.jobMu.lock(id)()
+	j, r := e.liveScreen(id, fp)
+	if r == nil {
+		return false
+	}
+	if err != nil {
+		e.finishScreen(j, r, err)
+		return false
+	}
+	if screenFlagged(answer, r.Title) {
+		n := len(r.Findings)
+		keep := n < screenMaxFrames
+		if keep {
+			e.St.SetKV(screenFrameKey(id, n), base64.StdEncoding.EncodeToString(img))
+		}
+		r.Findings = append(r.Findings, ScreenFinding{File: path, At: at, Answer: answer, Frame: keep})
+	}
+	if r.Done == nil {
+		r.Done = map[string]bool{}
+	}
+	r.Done[frameID(path, at)] = true
+	e.saveScreen(id, r)
+	return true
+}
+
+// finishScreen ends an attempt. The caller holds the job's lock.
+func (e *Engine) finishScreen(j store.Job, r *ScreenResult, err error) {
+	switch {
+	case err != nil:
+		r.Status, r.Error = "error", err.Error()
+		r.Attempts++
+		r.RetryAt = time.Now().Add(min(screenRetryBase<<min(r.Attempts-1, 10), screenRetryMax)).Unix()
+	case len(r.Findings) > 0:
+		r.Status = "flagged"
+	default:
+		r.Status = "clean"
+	}
+	e.saveScreen(j.ID, r)
+	if !r.pending() {
+		return
+	}
+	e.St.Event("warn", fmt.Sprintf("%s S%02d: %s", j.Title, j.Season, r.message()))
+	if j.Status == "holding" && strings.HasPrefix(j.Message, screenMessage) {
+		msg := r.message()
+		if _, note, found := strings.Cut(j.Message, screenNote); found {
+			msg += screenNote + note
+		}
+		j.Message = msg
+		_ = e.St.UpdateJob(j)
+	}
+}
+
+// stopScreens cancels running workers; their checks resume from the saved frames after a restart.
+func (e *Engine) stopScreens() {
+	if e.screenStop != nil {
+		e.screenStop()
+	}
 }
 
 // screenSamples picks one file per season and release group: the second when there are several.
@@ -208,65 +405,49 @@ func screenFingerprint(inst store.Instance, set store.Settings, samples []string
 	h := sha256.New()
 	fmt.Fprintf(h, "%q %q\n", set.ScreenURL, set.ScreenModel)
 	for _, p := range samples {
-		var size, mod int64
+		// Name and size only: parking the torrent can move the files, which must not look like a new pack.
+		var size int64
 		if st, err := os.Stat(filepath.Clean(mapPath(inst, p))); err == nil {
-			size, mod = st.Size(), st.ModTime().UnixNano()
+			size = st.Size()
 		}
-		fmt.Fprintf(h, "%q %d %d\n", p, size, mod)
+		fmt.Fprintf(h, "%q %d\n", p, size)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// runScreen checks every sample. The first failure ends it with an "error" result. frames[i] belongs to Findings[i].
-func runScreen(ctx context.Context, inst store.Instance, set store.Settings, title string, samples []string) (*ScreenResult, [][]byte) {
-	r := &ScreenResult{Status: "clean", Findings: []ScreenFinding{}}
-	var frames [][]byte
-	fail := func(format string, a ...any) (*ScreenResult, [][]byte) {
-		r.Status, r.Error = "error", fmt.Sprintf(format, a...)
-		return r, frames
-	}
-	if len(samples) == 0 {
-		return fail("there is no file to sample")
-	}
-	for _, p := range samples {
-		for _, at := range screenTimes {
-			img, err := frameFn(ctx, inst, p, at)
-			if err != nil {
-				return fail("could not read a frame of %s at %gs: %v", filepath.Base(p), at, err)
-			}
-			answer, err := classifyFrame(ctx, set, img)
-			if err != nil {
-				return fail("the vision model failed on %s at %gs: %v", filepath.Base(p), at, err)
-			}
-			if !screenFlagged(answer, title) {
-				continue
-			}
-			keep := len(frames) < screenMaxFrames
-			if keep {
-				frames = append(frames, img)
-			}
-			r.Status = "flagged"
-			r.Findings = append(r.Findings, ScreenFinding{File: p, At: at, Answer: answer, Frame: keep})
-		}
-	}
-	return r, frames
-}
-
 var (
-	screenExempt = regexp.MustCompile(`(?i)original|netflix|paramount|starz|showtime|mgm|crackle|warner|studios|previously|presents|dc comics`)
-	screenYear   = regexp.MustCompile(`\s*\((19|20)\d\d\)$`)
+	// Words that name a streaming service's or studio's own intro, or a recap.
+	screenExempt = regexp.MustCompile(`(?i)\b(netflix|paramount|starz|showtime|mgm|crackle|warner|studios|previously|dc comics)\b`)
+	// "original" and "presents" alone say too little to excuse a logo or a watermark, only a text card.
+	screenExemptC = regexp.MustCompile(`(?i)\b(original|presents)\b`)
+	screenYear    = regexp.MustCompile(`\s*\((19|20)\d\d\)$`)
 )
 
-// screenFlagged reads the model's answer: A, B or C is a finding, unless the text names a streaming service's or
+func notWord(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }
+
+// screenPick is the option letter an answer starts with. ok is false when it does not start with one, which means
+// the model did not answer the question.
+func screenPick(answer string) (pick byte, ok bool) {
+	a := strings.TrimLeftFunc(answer, notWord)
+	if a == "" || !strings.ContainsRune("ABCDabcd", rune(a[0])) {
+		return 0, false
+	}
+	if next, n := utf8.DecodeRuneInString(a[1:]); n > 0 && !notWord(next) {
+		return 0, false
+	}
+	return a[0] &^ 0x20, true
+}
+
+// screenFlagged reads a usable answer: A, B or C is a finding, unless the text names a streaming service's or
 // studio's own intro, a recap, or the show itself.
 func screenFlagged(answer, title string) bool {
-	a := strings.TrimLeftFunc(answer, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' })
-	if a == "" || !strings.ContainsRune("ABC", rune(a[0])) || screenExempt.MatchString(answer) {
+	pick, ok := screenPick(answer)
+	if !ok || pick == 'D' || screenExempt.MatchString(answer) || (pick == 'C' && screenExemptC.MatchString(answer)) {
 		return false
 	}
 	// A one or two letter title would appear in almost any answer, so it exempts nothing.
-	t := strings.ToLower(strings.TrimSpace(screenYear.ReplaceAllString(title, "")))
-	return len(t) < 3 || !strings.Contains(strings.ToLower(answer), t)
+	t := strings.TrimSpace(screenYear.ReplaceAllString(title, ""))
+	return len(t) < 3 || !regexp.MustCompile(`(?i)(^|[^\pL\pN])`+regexp.QuoteMeta(t)+`($|[^\pL\pN])`).MatchString(answer)
 }
 
 // classifyFrame asks the model (an OpenAI-compatible chat completions endpoint) about one JPEG.
@@ -318,7 +499,11 @@ func classifyFrame(ctx context.Context, set store.Settings, img []byte) (string,
 		return "", errors.New("empty answer")
 	}
 	answer := []rune(strings.Join(strings.Fields(out.Choices[0].Message.Content), " "))
-	return string(answer[:min(len(answer), 300)]), nil
+	text := string(answer[:min(len(answer), 300)])
+	if _, ok := screenPick(text); !ok {
+		return "", fmt.Errorf("unusable answer %q", string(answer[:min(len(answer), 80)]))
+	}
+	return text, nil
 }
 
 // screenHTTP never follows a redirect: the frames go only to the configured server.
@@ -339,6 +524,7 @@ func extractFrame(ctx context.Context, inst store.Instance, path string, at floa
 	ctx, cancel := context.WithTimeout(ctx, screenFrameTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+		"-format_whitelist", screenFormats, // real containers only: no playlist, concat or image-list demuxers
 		"-ss", strconv.FormatFloat(at, 'f', -1, 64), "-i", local, "-map", "0:v:0", "-frames:v", "1",
 		"-vf", "scale=640:360:out_range=full,format=yuvj420p", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1")
 	var errOut bytes.Buffer

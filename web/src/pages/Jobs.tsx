@@ -72,9 +72,14 @@ const heldByScreen = (j: { status: string; message: string }) => j.status === "h
 // ScreenDialog shows what the promo/watermark check flagged and lets the human accept it.
 function ScreenDialog({ id, onClose }: { id: number; onClose: () => void }) {
   const qc = useQueryClient();
-  const res = useQuery({ queryKey: ["screen", id], queryFn: () => api.screen(id), retry: false, gcTime: 0 });
+  // Refetched only while the check runs: what is shown is what gets approved.
+  const res = useQuery({
+    queryKey: ["screen", id], queryFn: () => api.screen(id), retry: false, gcTime: 0, refetchOnWindowFocus: false,
+    refetchInterval: (q) => (q.state.data?.status === "running" ? 5000 : false),
+  });
   const approve = useMutation({
-    mutationFn: () => api.approve(id),
+    mutationFn: (shown: string) => api.approveScreen(id, shown),
+    onError: () => res.refetch(),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["jobs"] }); onClose(); },
   });
   const r = res.data;
@@ -84,6 +89,7 @@ function ScreenDialog({ id, onClose }: { id: number; onClose: () => void }) {
         <div className="text-lg font-semibold">Promo and watermark check</div>
         {res.isLoading && <div className="text-muted">Loading…</div>}
         {res.error && <div className="text-sm text-bad">{(res.error as Error).message}</div>}
+        {r?.status === "running" && <div className="text-muted">The check is still running.</div>}
         {r?.status === "error" && <div className="text-sm text-warn">The check could not be completed: {r.error}</div>}
         {r && r.findings.length > 0 && (
           <div className="grid gap-3 sm:grid-cols-2">
@@ -104,7 +110,7 @@ function ScreenDialog({ id, onClose }: { id: number; onClose: () => void }) {
         {approve.error && <div className="text-sm text-bad">{(approve.error as Error).message}</div>}
         <div className="flex justify-end gap-2">
           <button className="btn" onClick={onClose}>Close</button>
-          <button className="btn btn-primary" disabled={!r || approve.isPending} onClick={() => approve.mutate()}>Approve and continue</button>
+          <button className="btn btn-primary" disabled={!r || r.status === "running" || approve.isPending} onClick={() => r && approve.mutate(r.fingerprint)}>Approve and continue</button>
         </div>
       </div>
     </div>

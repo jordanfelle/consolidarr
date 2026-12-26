@@ -418,6 +418,14 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 	if j.Deleted > 0 {
 		return fmt.Errorf("your old files were already deleted, so this pack is the only copy of the season; use Retry or Adopt instead of rejecting it")
 	}
+	aside := ""
+	if e.parking(j.ID) != nil { // parked by the promo check: it goes to its seed category, not back to Sonarr
+		where, err := e.setAsideParked(ctx, *j)
+		if err != nil {
+			return err
+		}
+		aside = where
+	}
 	queue, err := c.Queue(ctx, time.Minute)
 	if err != nil {
 		return err
@@ -440,6 +448,15 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 		if !safe {
 			msg += "; the release was NOT blocklisted, because the torrent could not be moved out of Sonarr's reach first"
 		}
+	} else if aside != "" {
+		msg += " (the download was kept: " + aside + ")"
+		if !strings.HasPrefix(aside, "moved to seed-") || !e.blocklistParked(ctx, c, *j) {
+			msg += "; the release was NOT blocklisted"
+			if research {
+				research = false
+				msg += ", so no search was started (it would find the same release)"
+			}
+		}
 	}
 	if research {
 		if _, err := c.SeasonSearch(ctx, j.SeriesID, j.Season); err != nil {
@@ -448,6 +465,7 @@ func (e *Engine) rejectBody(ctx context.Context, c *sonarr.Client, j *store.Job,
 	}
 	j.Status, j.Message = "failed", msg
 	_ = e.St.UpdateJob(*j)
+	e.clearScreen(j.ID)
 	e.St.SetKV(holdKey(j.ID), "")
 	e.St.Skip(skipKey(j.InstID, j.SeriesID, j.Season), skip, "rejected")
 	if isDub(j.Kind) {

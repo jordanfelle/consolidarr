@@ -487,9 +487,14 @@
    "ScreenResult": {
     "type": "object",
     "properties": {
+     "fingerprint": {
+      "type": "string",
+      "description": "Identifies what is shown; approving requires it."
+     },
      "status": {
       "type": "string",
       "enum": [
+       "running",
        "clean",
        "flagged",
        "error"
@@ -2444,6 +2449,15 @@
      }
     },
     "parameters": [
+     {
+      "name": "screen",
+      "in": "query",
+      "required": false,
+      "description": "For a job held by the promo check: the fingerprint of the findings that were looked at.",
+      "schema": {
+       "type": "string"
+      }
+     },
      {
       "name": "id",
       "in": "path",
