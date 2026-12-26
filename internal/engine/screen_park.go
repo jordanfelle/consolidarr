@@ -90,6 +90,8 @@ func (e *Engine) park(ctx context.Context, set store.Settings, j *store.Job) err
 	return nil
 }
 
+const parkWarning = screenNote + "WARNING: the torrent could not be moved out of Sonarr's category, so Sonarr may import it by itself"
+
 func parkedNote(cat string) string {
 	return screenNote + "The torrent is in the " + cat + " category meanwhile, so Sonarr leaves it alone"
 }
@@ -111,7 +113,7 @@ func (e *Engine) parkScreened(ctx context.Context, set store.Settings, j *store.
 		return parkedNote(reviewCategory(set))
 	}
 	e.warnOften(fmt.Sprintf("screen-park:%d", j.ID), fmt.Sprintf("%s S%02d: could not move the held pack out of Sonarr's reach, so Sonarr may import it by itself: %v", j.Title, j.Season, err))
-	return screenNote + "WARNING: the torrent could not be moved out of Sonarr's category, so Sonarr may import it by itself"
+	return parkWarning
 }
 
 // screenPath is where a sampled file is now: parking may have moved the torrent's files.

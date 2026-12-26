@@ -851,3 +851,59 @@ func TestFilesNoteAdmitsAPartialImport(t *testing.T) {
 		t.Fatal("wrong note")
 	}
 }
+
+func TestSchedulerOffOneOffRunLeavesOtherJobsAtReady(t *testing.T) {
+	fakeFrames(t, nil)
+	v, _, j, set := offEnv(t, "D")
+	pass(v, t, j.ID, set, completed())
+	v.e.screenWG.Wait()
+	v.e.saveOnce(Once{Active: true, Limit: 1})
+	if got := pass(v, t, j.ID, set, completed()); got.Status != "ready" || len(v.fake.deleted) != 0 {
+		t.Fatalf("%q (%s), deleted %v", got.Status, got.Message, v.fake.deleted)
+	}
+}
+
+func TestSchedulerOffRetriesAFailedImportAfterDelete(t *testing.T) {
+	fakeFrames(t, nil)
+	v, _, j, set := offEnv(t, "D")
+	pass(v, t, j.ID, set, completed())
+	v.e.screenWG.Wait()
+	v.st.SetKV(manualKey(j.ID), "1")
+	v.fake.failImport = 1
+	idlePass(v)
+	if got := v.status(t, j.ID); got.Status != "importing" || got.ImportCmd != 0 || len(v.fake.deleted) == 0 {
+		t.Fatalf("setup: %q cmd %d (%s)", got.Status, got.ImportCmd, got.Message)
+	}
+	idlePass(v)
+	if got := v.status(t, j.ID); got.ImportCmd == 0 {
+		t.Fatalf("import not retried: %q (%s)", got.Status, got.Message)
+	}
+}
+
+func TestSchedulerOffRetriesAFailedPark(t *testing.T) {
+	for _, answer := range []string{"A, MTV", "D"} {
+		t.Run(answer, func(t *testing.T) {
+			fakeFrames(t, nil)
+			v, _, j, set := offEnv(t, answer)
+			q := newFakeQbit(t, "btn", 1)
+			j.DownloadID = "d"
+			if err := v.st.UpdateJob(j); err != nil {
+				t.Fatal(err)
+			}
+			v.e.Qbit = nil // the move fails before anything is recorded
+			pass(v, t, j.ID, set, completed())
+			v.e.screenWG.Wait()
+			v.e.Qbit = q.client()
+			if answer == "D" { // still unfinished when the next idle pass comes
+				r := v.e.Screen(j.ID)
+				r.Status, r.Done, r.RetryAt = "error", nil, time.Now().Add(time.Hour).Unix()
+				v.e.saveScreen(j.ID, r)
+			}
+			idlePass(v)
+			got := v.status(t, j.ID)
+			if q.category() != DefaultReviewCategory || strings.Contains(got.Message, "WARNING") {
+				t.Fatalf("category %q, %q (%s)", q.category(), got.Status, got.Message)
+			}
+		})
+	}
+}

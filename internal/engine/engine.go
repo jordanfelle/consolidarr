@@ -1291,7 +1291,8 @@ func (e *Engine) advance(ctx context.Context, inst store.Instance, c *sonarr.Cli
 		if e.Screen(j.ID) != nil {
 			set = e.St.Settings() // the check took a while: dry run or automatic deletion may have been changed meanwhile
 		}
-		idle := ctx.Value(passiveKey{}) != nil && !set.SchedulerEnabled && !e.userStarted(j.ID)
+		// With the scheduler off, only jobs the user started may replace files; a one-off run is not a licence for the rest.
+		idle := !set.SchedulerEnabled && (ctx.Value(passiveKey{}) != nil || (e.Once().Active && e.Screen(j.ID) != nil)) && !e.userStarted(j.ID)
 		switch {
 		case set.DryRun || !set.AutoDelete || idle:
 			why := "waiting for manual approval or dry run is on"

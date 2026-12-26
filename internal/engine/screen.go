@@ -416,10 +416,14 @@ func (e *Engine) advancePassed(ctx context.Context) {
 	byInst := map[int64][]store.Job{}
 	for _, j := range jobs {
 		parked := e.parking(j.ID) != nil
-		if j.Status != "holding" || (!parked && e.Screen(j.ID) == nil) {
+		if !parked && e.Screen(j.ID) == nil {
 			continue
 		}
-		if parked || strings.HasPrefix(j.Message, "promo check") ||
+		// An import that is under way must be followed (and retried): its old files may already be deleted.
+		if j.Status != "importing" && j.Status != "holding" {
+			continue
+		}
+		if j.Status == "importing" || parked || strings.HasPrefix(j.Message, "promo check") ||
 			(strings.HasPrefix(j.Message, "waiting: ") && e.userStarted(j.ID)) {
 			byInst[j.InstID] = append(byInst[j.InstID], j)
 		}
@@ -445,6 +449,7 @@ func (e *Engine) safeAdvance(ctx context.Context, inst store.Instance, set store
 			return
 		}
 		if set.ScreenURL != "" && e.parking(j.ID) == nil && e.resumePending(inst, set, j.ID) {
+			e.retryPark(ctx, set, j.ID)
 			continue // nothing to verify again until the check has an answer
 		}
 		if c == nil {
@@ -475,6 +480,20 @@ func (e *Engine) resumePending(inst store.Instance, set store.Settings, id int64
 	}
 	e.resumeScreen(inst, set, id, r)
 	return true
+}
+
+// retryPark tries again to move an unchecked pack out of Sonarr's category when the last attempt failed.
+func (e *Engine) retryPark(ctx context.Context, set store.Settings, id int64) {
+	defer e.jobMu.lock(id)()
+	j, err := e.St.Job(id)
+	r := e.Screen(id)
+	if err != nil || r == nil || j.Status != "holding" || !strings.HasSuffix(j.Message, parkWarning) {
+		return
+	}
+	if msg := r.message() + e.parkScreened(ctx, set, &j); msg != j.Message {
+		j.Message = msg
+		_ = e.St.UpdateJob(j)
+	}
 }
 
 // stopScreens cancels running workers; their checks resume from the saved frames after a restart.
